@@ -3,6 +3,7 @@ import re
 import math
 import hashlib
 import asyncio
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Optional
 from pydantic import BaseModel
@@ -85,30 +86,55 @@ def _make_cache_key(text_a: str, text_b: str) -> str:
 
 
 class EmbeddingCache:
-    """LRU cache for computed embeddings, keyed by text hash."""
+    """LRU cache for computed embeddings, keyed by text hash.
+
+    A hit moves the entry to the most-recently-used end, so the entry evicted
+    at capacity is always the one that was read or written longest ago.
+    """
 
     def __init__(self, maxsize: int = 2048):
-        self._cache: dict[str, list[float]] = {}
+        self._cache: OrderedDict[str, list[float]] = OrderedDict()
         self._maxsize = maxsize
-        self._order: list[str] = []
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def _key(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
 
     def get(self, text: str) -> Optional[list[float]]:
-        key = hashlib.sha256(text.encode()).hexdigest()
-        return self._cache.get(key)
+        key = self._key(text)
+        vector = self._cache.get(key)
+        if vector is None:
+            self.misses += 1
+            return None
+        self._cache.move_to_end(key)
+        self.hits += 1
+        return vector
 
     def put(self, text: str, vector: list[float]):
-        key = hashlib.sha256(text.encode()).hexdigest()
+        if self._maxsize <= 0:
+            return
+        key = self._key(text)
         if key in self._cache:
-            self._order.remove(key)
+            self._cache.move_to_end(key)
         elif len(self._cache) >= self._maxsize:
-            oldest = self._order.pop(0)
-            self._cache.pop(oldest, None)
+            self._cache.popitem(last=False)
         self._cache[key] = vector
-        self._order.append(key)
+
+    def clear(self):
+        self._cache.clear()
+        self.hits = 0
+        self.misses = 0
 
     @property
     def size(self) -> int:
         return len(self._cache)
+
+    @property
+    def hit_rate(self) -> float:
+        total = self.hits + self.misses
+        return self.hits / total if total else 0.0
 
 
 _embedding_cache = EmbeddingCache(maxsize=2048)

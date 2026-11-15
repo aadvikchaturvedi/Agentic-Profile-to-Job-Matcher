@@ -85,9 +85,10 @@ sequenceDiagram
 - **Partial results instead of all-or-nothing.** If scraping succeeded but a later stage failed, the run is marked `partial`. If enrichment returns nothing, the parser's raw records are still saved, with confidence 0.1.
 - **Graceful LLM degradation.** MatchingAgent health-checks the LLM (`GET /v1/models`) first. If it's unreachable, every job gets a similarity-only score. If one job's LLM response won't parse, it re-prompts once ("previous response was not valid JSON"), then falls back to the embedding estimate for that job. `LLMClient.parse_json` strips markdown fences and preamble before decoding.
 - **Non-blocking model load.** The sentence-transformer is loaded in a thread executor in the background with a 15 s timeout, so a cold model never blocks the pipeline. Until it's ready, scoring uses token overlap.
-- **Polite scraping.** `DomainRateLimiter` keeps an asyncio-locked token bucket per hostname (1 request/s sustained, burst of 3 by default; `JOBEXTRACT_RATE_LIMIT_PER_DOMAIN`).
+- **Polite scraping.** Without Redis, `DomainRateLimiter` keeps an asyncio-locked token bucket per hostname (1 request/s sustained, burst of 3 by default; `JOBEXTRACT_RATE_LIMIT_PER_DOMAIN`).
 - **Cooperative pause / resume / stop.** Agents report progress through an event callback, and while a run is paused that callback blocks on an `asyncio.Condition`, so the run halts at its next progress report. Stop sets a flag that the pipeline checks between stages and before each retry, cancels the task, and marks the run `stopped` in the DB.
-- **Overlapping runs are serialized.** An in-process semaphore gate (`InMemoryRunGate`) ensures one pipeline executes at a time; additional runs wait their turn.
+- **Overlapping runs are serialized.** By default an in-process semaphore gate (`InMemoryRunGate`) runs one pipeline at a time. With `JOBEXTRACT_REDIS_ENABLED=true` and a reachable `JOBEXTRACT_REDIS_URL`, runs go through a Redis `LPUSH`/`BRPOP` queue instead (`TaskManager.enable_redis_queue`). If Redis is off, unreachable at startup or fails on enqueue, the app logs it and uses the in-memory gate.
+- **Optional shared rate limiting.** With Redis on, the scraper's per-domain limit becomes a Redis sorted-set sliding window (`RedisDomainRateLimiter`), so several backend processes share one budget per host. Adding and counting happen in one `MULTI`/`EXEC`, so concurrent callers can't both take the last slot. A Redis error mid-run drops that domain back to its local token bucket.
 - **Event durability.** Every agent event is written to SQLite as a `RunEvent`. A WebSocket that connects late (or reconnects) first gets the full event history, and a run that has already finished sends a terminal message and closes. The frontend reconnects with exponential backoff (1 s doubling, capped at 30 s, 10 attempts) and polls run detail every 2 s while a run is active.
 - **Health endpoint** reports LLM reachability, DB reachability (`SELECT 1`), CPU, memory and uptime. `/api/new/health/live` is a cheap liveness probe.
 
@@ -95,8 +96,25 @@ sequenceDiagram
 
 | Cache | Scope | Detail |
 |---|---|---|
-| `EmbeddingCache` | process | Hand-rolled LRU, 2,048 entries, keyed by SHA-256 of the text. Resume and job vectors are cached so repeated or overlapping postings across runs aren't re-encoded. |
+| `EmbeddingCache` | process | LRU on an `OrderedDict`, 2,048 entries, keyed by SHA-256 of the text. A hit moves the entry to the recent end, so eviction drops the least recently used vector. Tracks hits and misses. Resume and job vectors are cached so repeated or overlapping postings across runs aren't re-encoded. |
 | `_keyword_overlap` | process | `functools.lru_cache(maxsize=4096)` on the Jaccard fallback over frozen token sets. |
+
+## Benchmarks
+
+Offline, from `backend/benchmarks/bench_cache_limiter.py` (results in `backend/benchmarks/results.json`, 2-core CPU, Python 3.13.18).
+
+**Embedding cache hit rate.** Workload: 50,000 lookups over 10,000 job texts, with 80% of lookups going to the hottest 10% (seed 7). The cache only counts lookups here; it does not run the encoder, so read hit rate as the share of encoder calls avoided, not as a speed-up.
+
+| Capacity | LRU (current) | FIFO (previous) |
+|---|---|---|
+| 256 | 16.2% | 15.9% |
+| 1,024 | 57.0% | 50.3% |
+| 2,048 | 79.4% | 69.4% |
+
+**Rate limiters.**
+
+- In-memory token bucket at 5 req/s with burst 3: 33 concurrent requests were admitted at 4.999 req/s after the burst (-0.02% error).
+- Redis sliding window (5 per 0.5 s) shared by 2 clients on one Redis (fakeredis): 21 requests, never more than 5 in any window, finished in 2.007 s against an ideal 2.0 s.
 
 ## API
 
@@ -170,6 +188,8 @@ Settings come from `backend/new/config.py` (pydantic-settings, prefix `JOBEXTRAC
 | `JOBEXTRACT_MAX_RETRIES` / `JOBEXTRACT_RETRY_BASE_DELAY` | `2` / `1.0` | Agent retry policy |
 | `JOBEXTRACT_RATE_LIMIT_PER_DOMAIN` | `1` | Scraper requests per second per host |
 | `JOBEXTRACT_PLAYWRIGHT_HEADLESS` | `true` | Headless browser |
+| `JOBEXTRACT_REDIS_ENABLED` | `false` | Use Redis for the per-domain limiter and the run queue |
+| `JOBEXTRACT_REDIS_URL` | `redis://localhost:6379/0` | Redis server, checked with `PING` at startup |
 | `FRONTEND_URL` | unset | Extra CORS origin besides `http://localhost:3000` |
 
 ### Deployment config
@@ -189,19 +209,22 @@ backend/
     agents/                scraper, parser, enrichment, matching (+ BaseAgent)
     api/                   runs, resumes, health, ws
     llm_client.py          OpenAI-compatible client + tolerant JSON extraction
-    rate_limiter.py        per-domain token bucket; Redis sliding-window LLM limiter
+    rate_limiter.py        per-domain token bucket; Redis sliding-window limiters
     run_queue.py           Redis FIFO run queue; in-memory run gate
+    redis_client.py        optional shared Redis connection (PING at startup)
     models.py, db.py       SQLModel tables
     sample_jobs.html       offline fixture
     test_e2e.py            fixture-based pipeline check
+  tests/                   unit tests (cache, Redis limiter, run queue)
+  benchmarks/              cache and limiter benchmarks + results.json
 frontend-next/             Next.js UI (agent live stream, results grid, sidebar)
 ```
 
 ## Limitations and next steps
 
-- **Redis layer is written but not connected.** `rate_limiter.py` has a Redis sorted-set sliding-window LLM limiter and token-usage counter, and `run_queue.py` has an `LPUSH`/`BRPOP` FIFO run queue with a worker loop. Nothing creates a Redis client or calls `TaskManager.set_queue`, `LLMClient` doesn't call the limiter, and no Redis library is in `requirements.txt`. In practice runs go through the in-memory semaphore gate.
+- **Redis is optional and off by default.** When on, it carries the scraper's per-domain limit and the run queue. `LLMClient` still doesn't call the Redis LLM limiter. The Redis queue only executes runs enqueued by the same process, because pipelines hold in-process WebSocket callbacks; it serializes runs and survives Redis hiccups, but it is not a multi-worker job queue yet.
 - **Frontend API module missing from git.** Components import `@/lib/api`, but the repo's `.gitignore` has a bare `lib/` rule (meant for Python builds), so `frontend-next/src/lib/api.ts` was never committed. A fresh clone of the frontend won't build until that file is restored.
-- **CI points at a test directory that doesn't exist** (`backend/tests/`). The only test is the script-style `backend/new/test_e2e.py`.
+- **Tests.** `backend/tests/` has 22 unit tests (LRU order and capacity, Redis sliding window against fakeredis, shared budget across clients, fallback when Redis fails, Redis queue). CI runs them. The fixture-based `backend/new/test_e2e.py` needs a Playwright browser and runs locally: `python -m pytest backend/new/test_e2e.py` from the repo root.
 - **Deployment configs don't match the layout.** `fly.toml` and `docker-compose.yml` build `backend/` as the Docker context, but the Dockerfile and `requirements.txt` sit at the repo root. The Fly LLM base URL already ends in `/v1`, and the client adds another `/v1`. Compose sets `DATABASE_URL` where the app reads `JOBEXTRACT_DATABASE_URL`.
 - `httpx` (used by `LLMClient`) isn't pinned in `requirements.txt`, hence the explicit install above.
 - Heuristic parsing is tuned to conventional job-card markup. Heavily client-rendered boards and sites behind bot protection may need the LLM fallback or site-specific selectors.

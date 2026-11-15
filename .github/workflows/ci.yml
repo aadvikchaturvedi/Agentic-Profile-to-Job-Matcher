@@ -28,5 +28,5 @@ jobs:
         run: ls -R backend/
 
       - name: Run tests
-        # We explicitly run pytest against the backend folder
-        run: python -m pytest backend/tests/ -v --tb=short
+        # Test paths and pythonpath come from [tool.pytest.ini_options] in pyproject.toml
+        run: python -m pytest -v --tb=short

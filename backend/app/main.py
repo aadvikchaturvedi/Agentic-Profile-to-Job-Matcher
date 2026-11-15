@@ -7,6 +7,8 @@ from loguru import logger
 
 from app.utils.logging_config import setup_logging
 from new.db import init_db
+from new.redis_client import init_redis, close_redis
+from new.tasks import task_manager
 from new.api.runs import router as new_runs_router
 from new.api.health import router as new_health_router
 from new.api.ws import router as new_ws_router
@@ -17,7 +19,11 @@ from new.api.resumes import router as new_resumes_router
 async def lifespan(application: FastAPI):
     init_db()
     logger.info("New multi-agent job extractor DB initialized")
+    # Optional Redis: falls back to in-memory limiter + run gate when off/unreachable.
+    await task_manager.enable_redis_queue(await init_redis())
     yield
+    await task_manager.cleanup()
+    await close_redis()
 
 
 setup_logging()

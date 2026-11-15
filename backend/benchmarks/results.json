@@ -1,0 +1,50 @@
+{
+  "embedding_cache": {
+    "workload": "50,000 lookups over 10,000 texts; 80% of lookups hit the hottest 10% (seed 7)",
+    "results": [
+      {
+        "capacity": 256,
+        "requests": 50000,
+        "unique_texts": 7051,
+        "lru_hit_rate": 0.1623,
+        "fifo_hit_rate": 0.1594,
+        "lru_encoder_calls_saved": 0.1623
+      },
+      {
+        "capacity": 1024,
+        "requests": 50000,
+        "unique_texts": 7051,
+        "lru_hit_rate": 0.5695,
+        "fifo_hit_rate": 0.5026,
+        "lru_encoder_calls_saved": 0.5695
+      },
+      {
+        "capacity": 2048,
+        "requests": 50000,
+        "unique_texts": 7051,
+        "lru_hit_rate": 0.7944,
+        "fifo_hit_rate": 0.6941,
+        "lru_encoder_calls_saved": 0.7944
+      }
+    ]
+  },
+  "token_bucket": {
+    "configured_rate_per_s": 5.0,
+    "burst": 3,
+    "requests": 33,
+    "achieved_rate_per_s": 4.999,
+    "rate_error_pct": -0.02
+  },
+  "redis_sliding_window": {
+    "limit_per_window": 5,
+    "window_s": 0.5,
+    "clients_sharing_redis": 2,
+    "requests": 21,
+    "max_admitted_in_any_window": 5,
+    "total_time_s": 2.007,
+    "ideal_total_time_s": 2.0,
+    "note": "fakeredis; window check uses 10% slack for event-loop jitter"
+  },
+  "python": "3.13.18",
+  "cpu_count": 2
+}
