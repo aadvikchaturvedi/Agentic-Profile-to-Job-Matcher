@@ -4,6 +4,7 @@ import re
 import json
 from loguru import logger
 from new.agents.base import BaseAgent, LLMClient, EventCallback
+from new.text_match import has_word
 from new.llm_client import LLMClient as LLMClientImpl
 
 
@@ -54,7 +55,7 @@ class EnrichmentAgent(BaseAgent):
         text_lower = text.lower()
         found = set()
         for tech in TECH_TAXONOMY:
-            if tech in text_lower:
+            if has_word(tech, text_lower):
                 found.add(tech)
         return sorted(found)
 

@@ -29,7 +29,7 @@ ROUTES = [
     ("POST", "/api/new/runs/x/pause"), ("POST", "/api/new/runs/x/resume"),
     ("POST", "/api/new/runs/x/stop"), ("GET", "/api/new/runs/x/export"),
     ("GET", "/api/new/resumes/active"), ("POST", "/api/new/resumes"),
-    ("DELETE", "/api/new/resumes/x"),
+    ("DELETE", "/api/new/resumes/x"), ("DELETE", "/me"),
 ]
 
 
@@ -37,7 +37,7 @@ def test_route_list_is_complete(client):
     found = {
         (method.upper(), path.replace("{run_id}", "x").replace("{resume_id}", "x"))
         for path, ops in client.app.openapi()["paths"].items() for method in ops
-        if "/health" not in path
+        if "/health" not in path and path != "/privacy"
     }
     assert found == set(ROUTES)
 

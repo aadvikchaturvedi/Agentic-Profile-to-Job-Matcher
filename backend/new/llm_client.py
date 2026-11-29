@@ -1,13 +1,18 @@
+import asyncio
 import json
 import logging
 import httpx
+
+from new.config import settings
+from new.rate_limiter import get_llm_rate_limiter
 
 logger = logging.getLogger(__name__)
 
 
 class LLMClient:
     def __init__(self, base_url: str, model: str, api_key: str | None = None):
-        self.base_url = base_url.rstrip("/")
+        # Accept the base URL with or without the version suffix.
+        self.base_url = base_url.rstrip("/").removesuffix("/v1")
         self.model = model
         self.api_key = api_key
 
@@ -27,10 +32,13 @@ class LLMClient:
         if expect_json:
             payload["response_format"] = {"type": "json_object"}
 
-        async with httpx.AsyncClient(timeout=60.0) as client:
+        await get_llm_rate_limiter().check_rate_limit()
+        async with httpx.AsyncClient(timeout=settings.llm_timeout_seconds) as client:
             try:
-                response = await client.post(
-                    url, headers=self._headers(), json=payload
+                # httpx times out each read; wait_for bounds the whole call.
+                response = await asyncio.wait_for(
+                    client.post(url, headers=self._headers(), json=payload),
+                    settings.llm_timeout_seconds,
                 )
                 response.raise_for_status()
                 content = response.json()["choices"][0]["message"]["content"]

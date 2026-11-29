@@ -1,8 +1,15 @@
-from sqlalchemy import inspect, text
+from sqlalchemy import event, inspect, text
 from sqlmodel import SQLModel, create_engine, Session
 from new.config import settings
 
 engine = create_engine(settings.database_url, echo=False, hide_parameters=True)
+
+
+@event.listens_for(engine, "connect")
+def _sqlite_pragmas(connection, _record):
+    if engine.dialect.name == "sqlite":
+        # Overwrite deleted rows, so "delete my data" leaves nothing in the file.
+        connection.execute("PRAGMA secure_delete=ON")
 
 
 def init_db():

@@ -20,8 +20,8 @@ def setup_logging() -> None:
 
     logger.add(
         "logs/agentic-matcher.log",
-        rotation="10 MB",
-        retention="7 days",
+        rotation="1 day",
+        retention="6 days",  # /privacy promises 7 days in total
         format="{time:YYYY-MM-DD HH:mm:ss} | {level: <7} | {name}:{function} | {message}",
         level="DEBUG",
         diagnose=False,

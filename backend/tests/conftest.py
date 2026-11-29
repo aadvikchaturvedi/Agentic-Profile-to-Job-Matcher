@@ -11,18 +11,21 @@ os.environ["JOBEXTRACT_RETRY_BASE_DELAY"] = "0"
 os.environ["GROQ_API_KEY"] = ""
 os.environ["FRONTEND_URL"] = "http://localhost:3000"
 os.environ["EXTENSION_ORIGIN"] = ""
+os.environ["JOBEXTRACT_LLM_RATE_PER_MINUTE"] = "600000"
 os.environ["HF_HUB_OFFLINE"] = "1"
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
+from new import limits
 from new.db import init_db
 
 
 @pytest.fixture(autouse=True)
 def _db_ready():
     init_db()
+    limits.reset()
 
 
 @pytest.fixture

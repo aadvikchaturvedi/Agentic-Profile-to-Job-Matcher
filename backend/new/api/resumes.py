@@ -3,14 +3,17 @@ import json
 import re
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlmodel import Session, col, select
 
 from new.db import engine
 from new.auth import Owner
+from new.data_lifecycle import generation
+from new.limits import rate_limit
 from new.middleware import MAX_UPLOAD_BYTES, TOO_LARGE
 from new.models import JobMatch, Resume
 from new.resume_files import UnsupportedFile, extract_text
+from new.text_match import has_word, str_list
 from new.llm_client import LLMClient
 
 router = APIRouter(prefix="/api/new/resumes", tags=["new-resumes"])
@@ -32,15 +35,12 @@ async def _parse_resume_text(raw_text: str) -> dict:
         "Resume text:\n" + raw_text[:8000]
     )
     try:
-        raw = await llm.complete(prompt)
-        cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip())
-        cleaned = re.sub(r"\s*```$", "", cleaned)
-        data = json.loads(cleaned)
+        data = LLMClient.parse_json(await llm.complete(prompt, expect_json=True))
         return {
-            "skills": data.get("skills", []),
-            "years_experience": data.get("years_experience"),
-            "titles_held": data.get("titles_held", []),
-            "seniority_level": data.get("seniority_level"),
+            "skills": str_list(data.get("skills")),
+            "years_experience": float(data.get("years_experience") or 0) or None,
+            "titles_held": str_list(data.get("titles_held")),
+            "seniority_level": str(data.get("seniority_level") or "mid"),
         }
     except Exception:
         # Fallback: basic heuristic extraction
@@ -61,7 +61,7 @@ def _fallback_parse(text: str) -> dict:
     }
     text_lower = text.lower()
     for kw in skill_keywords:
-        if kw in text_lower:
+        if has_word(kw, text_lower):
             skills.append(kw)
 
     yr_match = re.search(r"(\d+)\s*\+?\s*years?", text_lower)
@@ -89,8 +89,9 @@ def _fallback_parse(text: str) -> dict:
     }
 
 
-@router.post("", response_model=dict)
+@router.post("", response_model=dict, dependencies=[Depends(rate_limit("uploads"))])
 async def upload_resume(owner: Owner, file: UploadFile = File(...)):
+    started = generation(owner)
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
 
@@ -106,6 +107,8 @@ async def upload_resume(owner: Owner, file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Could not extract text from file")
 
     parsed = await _parse_resume_text(raw_text)
+    if generation(owner) != started:
+        raise HTTPException(status_code=409, detail="Your data was deleted. Please try again.")
 
     with Session(engine) as session:
         # Deactivate this owner's existing resumes

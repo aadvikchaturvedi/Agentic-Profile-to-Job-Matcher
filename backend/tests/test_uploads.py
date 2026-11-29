@@ -35,7 +35,7 @@ def test_docx_text_includes_tables():
 def test_docx_upload_end_to_end(client, alice):
     res = upload(client, alice, "cv.docx", docx_bytes())
     assert res.status_code == 200
-    assert {"python", "docker", "kubernetes"} <= set(res.json()["parsed_skills"])
+    assert {"python", "docker", "kubernetes"} == set(res.json()["parsed_skills"])
     assert res.json()["years_experience"] == 7
 
 

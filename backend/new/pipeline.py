@@ -19,6 +19,7 @@ from new.agents.enrichment import EnrichmentAgent
 from new.agents.matching import MatchingAgent
 from new.models import Resume, JobMatch
 from new.rate_limiter import DomainRateLimiter
+from new.run_queue import RunSlot
 from loguru import logger
 
 
@@ -32,6 +33,7 @@ class Pipeline:
         self.rate_limiter = DomainRateLimiter(settings.rate_limit_per_domain)
         self._event_handlers: list[EventCallback] = []
         self._stop_requested = False
+        self.slot: Optional[RunSlot] = None
         self._unpaused = asyncio.Event()
         self._unpaused.set()
 
@@ -60,7 +62,15 @@ class Pipeline:
         async def callback(agent: str, status: str, message: str):
             if self._stop_requested:
                 return
-            await self._unpaused.wait()
+            if not self._unpaused.is_set():
+                # Give the slot away while paused, so nobody waits on this run.
+                if self.slot:
+                    self.slot.release()
+                await self._unpaused.wait()
+                if self.slot:
+                    await self.slot.acquire()
+                if self._stop_requested:
+                    return
             await self._emit(agent, status, message)
             await self._save_event(run_id, agent, status, message)
 
@@ -116,7 +126,8 @@ class Pipeline:
             if not run_obj:
                 logger.warning("Run {} not found in DB, aborting", run_id)
                 return
-            run_obj.status = "running"
+            # It may have been paused while queued.
+            run_obj.status = "running" if self._unpaused.is_set() else "paused"
             run_obj.started_at = datetime.now(timezone.utc)
             session.add(run_obj)
             session.commit()
@@ -309,6 +320,17 @@ class Pipeline:
             await self._finalize_run(run_id, "failed", start_time)
         finally:
             await scraper.cleanup()
+
+    async def fail_timed_out(self, run_id: str) -> None:
+        with Session(engine) as session:
+            run_obj = session.get(Run, run_id)
+            if run_obj:
+                run_obj.error = "The run took too long and was stopped."
+                session.add(run_obj)
+                session.commit()
+        await self._finalize_run(
+            run_id, "failed", time.monotonic() - settings.max_run_seconds
+        )
 
     async def _finalize_run(
         self, run_id: str, status: str, start_time: float

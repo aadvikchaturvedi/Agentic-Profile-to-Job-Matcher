@@ -3,13 +3,16 @@ import csv
 import io
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlmodel import Session, col, select, desc
 
 from new.api.ws import manager
 from new.auth import Owner
+from new.config import settings
+from new.data_lifecycle import generation
 from new.db import engine
 from new.event_bridge import make_ws_callback
+from new.limits import rate_limit
 from new.models import Run, Job, RunEvent, JobMatch, RunCreate
 from new.pipeline import Pipeline
 from new.safe_proxy import is_safe_url
@@ -39,11 +42,26 @@ def _csv_safe(value: str) -> str:
     return f"'{value}" if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
 
 
-@router.post("", response_model=dict)
+@router.post("", response_model=dict, dependencies=[Depends(rate_limit("runs"))])
 async def create_run(body: RunCreate, owner: Owner):
+    started = generation(owner)
     if not await is_safe_url(body.url):
         raise HTTPException(
             status_code=400, detail="Enter a public http:// or https:// address."
+        )
+
+    # No await between these checks and start_run, so they can't be raced.
+    if generation(owner) != started:
+        raise HTTPException(status_code=409, detail="Your data was deleted. Please try again.")
+    if task_manager.active_count(owner) >= settings.max_active_runs_per_owner:
+        raise HTTPException(
+            status_code=429, detail="You already have several runs in progress. Wait for one to finish.",
+            headers={"Retry-After": "60"},
+        )
+    if task_manager.active_count() >= settings.max_active_runs:
+        raise HTTPException(
+            status_code=503, detail="The service is busy. Please try again in a few minutes.",
+            headers={"Retry-After": "120"},
         )
 
     with Session(engine) as session:
@@ -62,7 +80,7 @@ async def create_run(body: RunCreate, owner: Owner):
 
     pipeline = Pipeline()
     pipeline.on_event(make_ws_callback(run_id))
-    task_manager.start_run(run_id, pipeline)
+    task_manager.start_run(run_id, pipeline, owner)
 
     return {"run_id": run_id, "status": "pending", "url": body.url}
 

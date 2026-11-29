@@ -96,7 +96,26 @@ class InMemoryRunGate:
         return self._sem.locked()
 
 
-_run_gate = InMemoryRunGate(max_concurrent=1)
+class RunSlot:
+    """One run's hold on the gate. Safe to release twice, so a paused run can
+    give its place away and the normal cleanup still balances."""
+
+    def __init__(self, gate: InMemoryRunGate):
+        self._gate = gate
+        self._held = False
+
+    async def acquire(self) -> None:
+        if not self._held:
+            await self._gate.acquire()
+            self._held = True
+
+    def release(self) -> None:
+        if self._held:
+            self._held = False
+            self._gate.release()
+
+
+_run_gate = InMemoryRunGate(max_concurrent=settings.max_concurrent_runs)
 _queue: Optional[RedisPipelineQueue] = None
 
 

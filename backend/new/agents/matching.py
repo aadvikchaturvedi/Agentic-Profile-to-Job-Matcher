@@ -12,6 +12,7 @@ from loguru import logger
 from new.agents.base import BaseAgent, EventCallback
 from new.llm_client import LLMClient as LLMClientImpl
 from new.config import settings
+from new.text_match import str_list
 
 
 class ScoringSchema(BaseModel):
@@ -28,6 +29,8 @@ SCORING_RUBRIC = (
     "- 6-8: strong overlap, 1-3 notable skill gaps, comparable seniority\n"
     "- 3-5: partial overlap, meaningfully different seniority or missing core requirements\n"
     "- 1-2: different domain/role entirely, resume not a reasonable fit\n"
+    "Return a JSON object with keys: match_score (integer 1-10), matched_skills (list of strings), "
+    "missing_skills (list of strings), improvement_notes (string).\n"
     "Respond ONLY with valid JSON. No preamble, no markdown, no code fences."
 )
 
@@ -171,9 +174,9 @@ class MatchingAgent(BaseAgent):
                 data = LLMClientImpl.parse_json(raw)
                 return {
                     "match_score": min(10, max(1, int(data.get("match_score", 5)))),
-                    "matched_skills": data.get("matched_skills", []),
-                    "missing_skills": data.get("missing_skills", []),
-                    "improvement_notes": data.get("improvement_notes", ""),
+                    "matched_skills": str_list(data.get("matched_skills")),
+                    "missing_skills": str_list(data.get("missing_skills")),
+                    "improvement_notes": str(data.get("improvement_notes") or "")[:2000],
                     "reasoning": data.get("reasoning", ""),
                     "llm_scored": True,
                 }
@@ -286,12 +289,15 @@ class MatchingAgent(BaseAgent):
         )
 
         matches = []
+        failures = 0
         for rank, (sim, idx) in enumerate(scored):
             job = enriched_jobs[idx]
             job_title = job.get("title", "Unknown")
 
-            if rank < llm_count:
+            # After repeated failures stop asking, or an outage would use up the run.
+            if rank < llm_count and failures < 2:
                 result = await self._llm_score_job(resume_profile, job, sim)
+                failures = failures + 1 if result is None else 0
                 if result is None:
                     result = {
                         "match_score": round(1 + 9 * sim, 1),

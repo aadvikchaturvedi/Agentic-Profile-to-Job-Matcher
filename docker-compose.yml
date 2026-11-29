@@ -4,23 +4,22 @@ services:
   ollama:
     image: ollama/ollama
     ports:
-      - "11434:11434"
+      - "127.0.0.1:11434:11434"
     volumes:
       - ollama_data:/root/.ollama
     restart: unless-stopped
 
   api:
     build:
-      context: ./backend
+      context: .
       dockerfile: Dockerfile
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - JOBEXTRACT_LLM_BASE_URL=http://ollama:11434
       - JOBEXTRACT_LLM_MODEL=mistral
-      - GROQ_API_KEY=
-      - DATABASE_URL=sqlite:////data/jobextract.db
-      - FRONTEND_URL=https://your-app.vercel.app
+      - JOBEXTRACT_DATABASE_URL=sqlite:////data/jobextract.db
+      - FRONTEND_URL=http://localhost:3000
     volumes:
       - sqlite_data:/data
     depends_on:

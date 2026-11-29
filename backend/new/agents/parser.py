@@ -76,6 +76,13 @@ class ParserAgent(BaseAgent):
                 })
         return candidates
 
+    @staticmethod
+    def _visible_text(html: str) -> str:
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["head", "script", "style", "noscript", "svg"]):
+            tag.decompose()
+        return soup.get_text(separator="\n", strip=True)
+
     async def _parse_with_llm(self, html_snippets: list[str]) -> list[dict]:
         # Skip the LLM call entirely when there's nothing meaningful to parse.
         if not html_snippets or not any((s or "").strip() for s in html_snippets):
@@ -83,28 +90,29 @@ class ParserAgent(BaseAgent):
 
         prompt = (
             "You are a job listing parser. Extract structured job data from the "
-            "following HTML snippets. For each job, extract: title, company, "
+            "following page text. For each job, extract: title, company, "
             "location (if found), and any salary information.\n\n"
-            "Return a JSON array of objects with keys: title, company, "
-            "location_raw, salary_text, source_snippet.\n"
-            "If you cannot find any jobs, return an empty array [].\n"
+            'Return a JSON object {"jobs": [...]} whose items have keys: title, company, '
+            "location_raw, salary_text, source_snippet (a short quote naming key skills).\n"
+            'If you cannot find any jobs, return {"jobs": []}.\n'
             "Do NOT wrap in markdown code blocks.\n\n"
-            "HTML snippets:\n"
+            "Page text:\n"
         )
         for i, snippet in enumerate(html_snippets[:5], 1):
-            prompt += f"\n--- snippet {i} ---\n{snippet[:1500]}\n"
+            prompt += f"\n--- snippet {i} ---\n{snippet[:8000]}\n"
 
         try:
-            raw = await self.llm_client.complete(prompt)
-            # Use the shared robust JSON parser so markdown fences and
-            # preamble text are handled correctly.
-            data = LLMClientImpl.parse_json(raw)
-            if isinstance(data, list):
-                return data
-            if isinstance(data, dict) and "jobs" in data:
-                jobs_value = data["jobs"]
-                return jobs_value if isinstance(jobs_value, list) else []
-            return []
+            raw = await self.llm_client.complete(prompt, expect_json=True)
+            jobs = LLMClientImpl.parse_json(raw).get("jobs")
+            if not isinstance(jobs, list):
+                return []
+            # The model can return anything, so keep only well-formed strings.
+            keys = ("title", "company", "location_raw", "salary_text", "source_snippet")
+            return [
+                {k: v.strip()[:500] for k, v in j.items() if k in keys and isinstance(v, str)}
+                for j in jobs[:100]
+                if isinstance(j, dict) and isinstance(j.get("title"), str) and j["title"].strip()
+            ]
         except Exception as e:
             logger.error(
                 "[AGENT:ParserAgent] _parse_with_llm failed: {}: {}",
@@ -164,8 +172,8 @@ class ParserAgent(BaseAgent):
                 "progress",
                 "Few results found, attempting LLM-assisted extraction...",
             )
-            html_for_llm = [p.get("html", "")[:8000] for p in pages[:3]]
-            llm_jobs = await self._parse_with_llm(html_for_llm)
+            page_text = [self._visible_text(p.get("html", "")) for p in pages[:3]]
+            llm_jobs = await self._parse_with_llm(page_text)
             existing_titles = {j["title"].lower() for j in all_jobs}
             for j in llm_jobs:
                 if j.get("title", "").lower() not in existing_titles:
