@@ -6,7 +6,7 @@ const band = (j: Job) => (j.match.limited ? "unknown" : j.match.score >= 70 ? "g
 export function JobCard({ job }: { job: Job }) {
   const [open, setOpen] = useState(false);
   const details = useId();
-  const meta = [job.workplace, job.workplace === job.location ? "" : job.location, job.salary].filter(Boolean);
+  const meta = [job.location.toLowerCase().includes(job.workplace.toLowerCase()) ? "" : job.workplace, job.location, job.salary].filter(Boolean);
   return (
     <li className="card">
       <div className="card-head">
