@@ -2,14 +2,15 @@
 
 import { useRef, useEffect } from "react";
 import { WsEvent } from "@/hooks/useRunSocket";
+import { parseUtc } from "@/lib/api";
 import { Loader } from "lucide-react";
 
 const AGENT_COLORS: Record<string, string> = {
-  scraper: "text-amber-400",
-  parser: "text-blue-400",
-  enrichment: "text-emerald-400",
-  matching: "text-violet-400",
-  pipeline: "text-purple-400",
+  scraper: "text-amber-700",
+  parser: "text-blue-700",
+  enrichment: "text-emerald-700",
+  matching: "text-violet-700",
+  pipeline: "text-purple-700",
 };
 
 const AGENT_LABELS: Record<string, string> = {
@@ -24,18 +25,18 @@ const AGENT_ORDER = ["scraper", "parser", "enrichment", "matching"];
 
 function AgentStatusPill({ status }: { status: string }) {
   const colors: Record<string, string> = {
-    idle: "bg-[#2c2c2e] text-[#6b6b6b]",
+    idle: "bg-[#2c2c2e] text-[#d4d4d4]",
     started: "bg-[#2c2c2e] text-yellow-400",
     running: "bg-[#2c2c2e] text-yellow-400",
     progress: "bg-[#2c2c2e] text-yellow-400",
     completed: "bg-[#2c2c2e] text-green-400",
     failed: "bg-[#2c2c2e] text-red-400",
-    skipped: "bg-[#2c2c2e] text-[#6b6b6b]",
+    skipped: "bg-[#2c2c2e] text-[#d4d4d4]",
   };
   return (
     <span
       className={`text-[10px] font-medium px-1.5 py-0.5 rounded-full ${
-        colors[status] || "bg-[#2c2c2e] text-[#6b6b6b]"
+        colors[status] || "bg-[#2c2c2e] text-[#d4d4d4]"
       }`}
     >
       {status === "started" || status === "progress" ? "running" : status}
@@ -52,12 +53,12 @@ function AgentTrack({
   events: WsEvent[];
   runStatus?: string;
 }) {
-  const logEndRef = useRef<HTMLDivElement>(null);
+  const logRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (logEndRef.current) {
-      logEndRef.current.scrollIntoView({ behavior: "smooth" });
-    }
+    // Scroll only the log itself; scrollIntoView would move the page too.
+    const log = logRef.current;
+    if (log) log.scrollTop = log.scrollHeight;
   }, [events]);
 
   const agentEvents = events.filter((e) => e.data.agent === name);
@@ -91,11 +92,11 @@ function AgentTrack({
         </div>
         <AgentStatusPill status={status || "idle"} />
       </div>
-      <div className="h-40 overflow-y-auto p-2 font-mono text-[11px] leading-relaxed bg-[#fafafa]">
+      <div ref={logRef} tabIndex={0} role="log" aria-live="off" aria-label={`${AGENT_LABELS[name] || name} log`} className="h-40 overflow-y-auto p-2 font-mono text-[11px] leading-relaxed bg-[#fafafa]">
         {agentEvents.length === 0 && (
           <p
             className={`italic ${
-              isRunFailed ? "text-red-500 font-medium" : "text-[#9e9e9e]"
+              isRunFailed ? "text-red-500 font-medium" : "text-[#6b6b6b]"
             }`}
           >
             {isRunFailed
@@ -110,23 +111,22 @@ function AgentTrack({
               e.data.status === "failed"
                 ? "text-red-600 font-semibold bg-red-50 border border-red-200 rounded px-1.5 py-1 my-0.5"
                 : e.data.status === "completed"
-                  ? "text-green-600"
+                  ? "text-green-700"
                   : e.data.status === "skipped"
-                    ? "text-gray-400 italic"
+                    ? "text-gray-600 italic"
                     : e.data.status === "started" || e.data.status === "progress"
                       ? "text-gray-700"
                       : "text-gray-500"
             }`}
           >
-            <span className="text-[#9e9e9e] mr-1 font-normal">
+            <span className="text-[#6b6b6b] mr-1 font-normal">
               {e.data.timestamp
-                ? new Date(e.data.timestamp).toLocaleTimeString()
+                ? parseUtc(e.data.timestamp).toLocaleTimeString()
                 : ""}
             </span>
             {">"} {e.data.message}
           </div>
         ))}
-        <div ref={logEndRef} />
       </div>
     </div>
   );
