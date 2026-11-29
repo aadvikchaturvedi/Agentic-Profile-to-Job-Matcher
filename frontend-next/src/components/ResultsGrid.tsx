@@ -30,10 +30,10 @@ function ConfidenceBar({ score }: { score: number }) {
       <span
         className={`text-[11px] font-medium ${
           score >= 0.8
-            ? "text-green-600"
+            ? "text-green-700"
             : score >= 0.5
-              ? "text-amber-600"
-              : "text-gray-400"
+              ? "text-amber-700"
+              : "text-gray-600"
         }`}
       >
         {Math.round(score * 100)}%
@@ -44,14 +44,14 @@ function ConfidenceBar({ score }: { score: number }) {
 
 function MatchScoreBadge({ score, llmScored }: { score: number | null; llmScored?: boolean }) {
   if (score === null || score === undefined) {
-    return <span className="text-[11px] text-[#9e9e9e]">—</span>;
+    return <span className="text-[11px] text-[#6b6b6b]">—</span>;
   }
   const color =
     score >= 7
       ? "bg-gray-900 text-white"
       : score >= 5
         ? "bg-gray-200 text-gray-700"
-        : "bg-gray-100 text-gray-400";
+        : "bg-gray-100 text-gray-600";
   return (
     <span className="relative inline-flex items-center gap-1">
       <span className={`text-[12px] font-bold px-2 py-0.5 rounded ${color}`}>
@@ -59,7 +59,7 @@ function MatchScoreBadge({ score, llmScored }: { score: number | null; llmScored
         <span className="text-[9px] opacity-60">/10</span>
       </span>
       {!llmScored && (
-        <span className="text-[9px] text-[#9e9e9e]" title="Estimated from embedding similarity">
+        <span className="text-[9px] text-[#6b6b6b]" title="Estimated from embedding similarity">
           ~
         </span>
       )}
@@ -94,12 +94,25 @@ function ExpandableRow({ job, hasResume }: { job: JobRecord; hasResume: boolean 
         className="border-b border-[#f0f0f0] hover:bg-[#fafafa] transition-colors cursor-pointer"
         onClick={() => setOpen(!open)}
       >
-        <td className="px-2 py-3 text-[#9e9e9e]">
-          {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        <td className="px-2 py-3 text-[#6b6b6b]">
+          {hasResume && match && (
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-label={`Match details for ${job.title || "job"}`}
+              onClick={(e) => {
+                e.stopPropagation(); // the row toggles too
+                setOpen(!open);
+              }}
+              className="p-1.5"
+            >
+              {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+            </button>
+          )}
         </td>
-        <td className="px-4 py-3 font-medium text-[#1c1c1e]">
+        <th scope="row" className="text-left px-4 py-3 font-medium text-[#1c1c1e]">
           {job.title || "—"}
-        </td>
+        </th>
         <td className="px-4 py-3 text-[#6b6b6b]">
           <div className="flex items-center gap-1.5">
             <Building size={12} />
@@ -108,10 +121,10 @@ function ExpandableRow({ job, hasResume }: { job: JobRecord; hasResume: boolean 
         </td>
         <td className="px-4 py-3">
           <div className="flex items-center gap-1.5">
-            <MapPin size={12} className="text-[#9e9e9e]" />
+            <MapPin size={12} className="text-[#6b6b6b]" />
             <LocationBadge type={job.location_type} />
             {job.location_raw && (
-              <span className="text-[11px] text-[#9e9e9e] ml-1 truncate max-w-[80px]">
+              <span className="text-[11px] text-[#6b6b6b] ml-1 truncate max-w-[80px]">
                 {job.location_raw}
               </span>
             )}
@@ -133,7 +146,7 @@ function ExpandableRow({ job, hasResume }: { job: JobRecord; hasResume: boolean 
               </span>
             ))}
             {(job.tech_stack || []).length > 3 && (
-              <span className="text-[10px] text-[#9e9e9e]">
+              <span className="text-[10px] text-[#6b6b6b]">
                 +{job.tech_stack.length - 3}
               </span>
             )}
@@ -171,7 +184,7 @@ function ExpandableRow({ job, hasResume }: { job: JobRecord; hasResume: boolean 
                   {match.missing_skills.map((s) => (
                     <span
                       key={s}
-                      className="text-[11px] px-2 py-0.5 rounded bg-gray-100 text-gray-400 border border-gray-200"
+                      className="text-[11px] px-2 py-0.5 rounded bg-gray-100 text-gray-600 border border-gray-200"
                     >
                       {s}
                     </span>
@@ -241,8 +254,8 @@ export default function ResultsGrid({
 
   if (jobs.length === 0) {
     return (
-      <div className="flex items-center justify-center h-64 text-[#9e9e9e] text-sm">
-        No jobs found for this URL.
+      <div className="flex items-center justify-center h-64 text-[#6b6b6b] text-sm">
+        No jobs found. Use the address of a page that lists jobs.
       </div>
     );
   }
@@ -250,30 +263,33 @@ export default function ResultsGrid({
   return (
     <div>
       {/* Search & filters */}
-      <div className="flex items-center gap-3 mb-4">
-        <div className="flex-1 relative">
+      <div className="flex flex-wrap items-center gap-3 mb-4">
+        <div className="flex-1 basis-60 relative">
           <Search
             size={14}
-            className="absolute left-3 top-1/2 -translate-y-1/2 text-[#9e9e9e]"
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-[#6b6b6b]"
           />
           <input
             type="text"
+            aria-label="Search by title, company, or tech"
             placeholder="Search by title, company, or tech..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#e5e5e5] text-[13px] bg-white focus:outline-none focus:border-[#6366f1] transition-colors"
+            className="w-full pl-9 pr-3 py-2 rounded-lg border border-[#e5e5e5] text-[13px] bg-white focus:border-[#6366f1] transition-colors"
           />
         </div>
         <div className="flex gap-1">
           {["remote", "hybrid", "onsite"].map((lt) => (
             <button
               key={lt}
+              type="button"
+              aria-pressed={locationFilter === lt}
               onClick={() =>
                 setLocationFilter(locationFilter === lt ? null : lt)
               }
               className={`px-3 py-1.5 rounded-lg text-[12px] font-medium border transition-colors ${
                 locationFilter === lt
-                  ? "bg-[#6366f1] text-white border-[#6366f1]"
+                  ? "bg-[#4f46e5] text-white border-[#4f46e5]"
                   : "bg-white text-[#6b6b6b] border-[#e5e5e5] hover:border-[#6366f1]"
               }`}
             >
@@ -284,22 +300,26 @@ export default function ResultsGrid({
         {hasResume && (
           <>
             <button
+              type="button"
+              aria-pressed={strongOnly}
               onClick={() => setStrongOnly(!strongOnly)}
               className={`px-3 py-1.5 rounded-lg text-[12px] font-medium border transition-colors ${
                 strongOnly
-                  ? "bg-[#6366f1] text-white border-[#6366f1]"
+                  ? "bg-[#4f46e5] text-white border-[#4f46e5]"
                   : "bg-white text-[#6b6b6b] border-[#e5e5e5] hover:border-[#6366f1]"
               }`}
             >
               Strong matches (≥7)
             </button>
             <button
+              type="button"
+              aria-pressed={sortBy === "match"}
               onClick={() =>
                 setSortBy(sortBy === "match" ? "default" : "match")
               }
               className={`px-3 py-1.5 rounded-lg text-[12px] font-medium border transition-colors ${
                 sortBy === "match"
-                  ? "bg-[#6366f1] text-white border-[#6366f1]"
+                  ? "bg-[#4f46e5] text-white border-[#4f46e5]"
                   : "bg-white text-[#6b6b6b] border-[#e5e5e5] hover:border-[#6366f1]"
               }`}
             >
@@ -312,7 +332,7 @@ export default function ResultsGrid({
       {/* No resume banner */}
       {!hasResume && jobs.length > 0 && (
         <div className="mb-3 flex items-center gap-2 px-4 py-2 rounded-lg bg-gray-50 border border-[#e5e5e5]">
-          <AlertCircle size={14} className="text-[#9e9e9e]" />
+          <AlertCircle size={14} className="text-[#6b6b6b]" />
           <span className="text-[12px] text-[#6b6b6b]">
             Upload a resume in the sidebar to see match scores.
           </span>
@@ -320,31 +340,32 @@ export default function ResultsGrid({
       )}
 
       {/* Table */}
-      <div className="border border-[#e5e5e5] rounded-lg overflow-hidden bg-white">
+      <div className="border border-[#e5e5e5] rounded-lg overflow-x-auto bg-white">
         <table className="w-full text-[13px]">
+          <caption className="visually-hidden">Extracted jobs</caption>
           <thead>
             <tr className="border-b border-[#e5e5e5] bg-[#fafafa]">
-              <th className="w-8 px-2 py-2.5" />
-              <th className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
+              <th scope="col" className="w-8 px-2 py-2.5"><span className="visually-hidden">Details</span></th>
+              <th scope="col" className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
                 Title
               </th>
-              <th className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
+              <th scope="col" className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
                 Company
               </th>
-              <th className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
+              <th scope="col" className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
                 Location
               </th>
-              <th className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
+              <th scope="col" className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
                 Salary
               </th>
-              <th className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
+              <th scope="col" className="text-left px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
                 Tech Stack
               </th>
-              <th className="text-right px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
+              <th scope="col" className="text-right px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
                 Confidence
               </th>
               {hasResume && (
-                <th className="text-center px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
+                <th scope="col" className="text-center px-4 py-2.5 font-medium text-[#6b6b6b] text-[11px] uppercase tracking-wider">
                   Match
                 </th>
               )}
@@ -357,12 +378,12 @@ export default function ResultsGrid({
           </tbody>
         </table>
         {filtered.length === 0 && (
-          <div className="p-8 text-center text-[#9e9e9e] text-sm">
+          <div className="p-8 text-center text-[#6b6b6b] text-sm">
             No jobs match your filters.
           </div>
         )}
       </div>
-      <p className="text-[11px] text-[#9e9e9e] mt-2">
+      <p role="status" className="text-[11px] text-[#6b6b6b] mt-2">
         Showing {filtered.length} of {jobs.length} jobs
         {strongOnly && " (strong matches only)"}
       </p>

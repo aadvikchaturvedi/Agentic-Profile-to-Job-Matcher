@@ -15,7 +15,7 @@ class TokenBucket:
     def __init__(self, rate: float = 1.0, burst: int = 3):
         self.rate = rate
         self.burst = burst
-        self.tokens = burst
+        self.tokens = float(burst)
         self.last_refill = time.monotonic()
         self._lock = asyncio.Lock()
 
@@ -115,10 +115,9 @@ class RedisTokenBucket:
             if not self._warned:
                 self._warned = True
                 logger.warning(
-                    "Redis rate limiter unavailable ({}: {}); "
+                    "Redis rate limiter unavailable ({}); "
                     "using in-memory token bucket",
                     type(e).__name__,
-                    e,
                 )
             return waited + await self._local.acquire()
 

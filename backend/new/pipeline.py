@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from new.db import engine
 from new.models import Run, Job, RunEvent
@@ -20,6 +20,7 @@ from new.agents.matching import MatchingAgent
 from new.models import Resume, JobMatch
 from new.rate_limiter import build_domain_rate_limiter
 from new.redis_client import get_redis
+from new.run_queue import RunSlot
 from loguru import logger
 
 
@@ -33,8 +34,9 @@ class Pipeline:
         self.rate_limiter = build_domain_rate_limiter(get_redis())
         self._event_handlers: list[EventCallback] = []
         self._stop_requested = False
-        self._paused = False
-        self._pause_cond = asyncio.Condition()
+        self.slot: Optional[RunSlot] = None
+        self._unpaused = asyncio.Event()
+        self._unpaused.set()
 
     def on_event(self, handler: EventCallback):
         self._event_handlers.append(handler)
@@ -61,9 +63,15 @@ class Pipeline:
         async def callback(agent: str, status: str, message: str):
             if self._stop_requested:
                 return
-            async with self._pause_cond:
-                while self._paused:
-                    await self._pause_cond.wait()
+            if not self._unpaused.is_set():
+                # Give the slot away while paused, so nobody waits on this run.
+                if self.slot:
+                    self.slot.release()
+                await self._unpaused.wait()
+                if self.slot:
+                    await self.slot.acquire()
+                if self._stop_requested:
+                    return
             await self._emit(agent, status, message)
             await self._save_event(run_id, agent, status, message)
 
@@ -75,16 +83,16 @@ class Pipeline:
 
     def request_stop(self):
         self._stop_requested = True
-        self._paused = False
+        self._unpaused.set()
 
     def request_pause(self):
-        self._paused = True
+        self._unpaused.clear()
 
     def request_resume(self):
-        self._paused = False
+        self._unpaused.set()
 
     async def _retry_agent(self, agent: BaseAgent, context: dict, name: str) -> dict:
-        last_error = None
+        last_error = ""
         for attempt in range(1 + settings.max_retries):
             if self._stop_requested:
                 return {"error": "Stopped", "_stopped": True}
@@ -123,11 +131,13 @@ class Pipeline:
             if not run_obj:
                 logger.warning("Run {} not found in DB, aborting", run_id)
                 return
-            run_obj.status = "running"
+            # It may have been paused while queued.
+            run_obj.status = "running" if self._unpaused.is_set() else "paused"
             run_obj.started_at = datetime.now(timezone.utc)
             session.add(run_obj)
             session.commit()
             run_url = run_obj.url
+            run_owner = run_obj.owner_id
             run_max_pages = run_obj.max_pages
 
         logger.info("Run {} starting — url={} max_pages={}", run_id, run_url, run_max_pages)
@@ -240,7 +250,9 @@ class Pipeline:
             match_result = {}
             with Session(engine) as session:
                 active_resume = session.exec(
-                    select(Resume).where(Resume.is_active == True)
+                    select(Resume).where(
+                        col(Resume.is_active).is_(True), Resume.owner_id == run_owner
+                    )
                 ).first()
 
             if active_resume:
@@ -313,6 +325,17 @@ class Pipeline:
             await self._finalize_run(run_id, "failed", start_time)
         finally:
             await scraper.cleanup()
+
+    async def fail_timed_out(self, run_id: str) -> None:
+        with Session(engine) as session:
+            run_obj = session.get(Run, run_id)
+            if run_obj:
+                run_obj.error = "The run took too long and was stopped."
+                session.add(run_obj)
+                session.commit()
+        await self._finalize_run(
+            run_id, "failed", time.monotonic() - settings.max_run_seconds
+        )
 
     async def _finalize_run(
         self, run_id: str, status: str, start_time: float

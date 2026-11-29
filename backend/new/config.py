@@ -21,9 +21,28 @@ class Settings(BaseSettings):
         validation_alias="GROQ_API_KEY"
     )
     llm_provider: str = "ollama"
+    # Browser origins allowed to call the API: the extension, plus localhost in dev.
+    # Development only: set to empty in production.
+    frontend_url: str = Field(
+        default="http://localhost:3000", validation_alias="FRONTEND_URL"
+    )
+    # Placeholder: set to chrome-extension://<extension-id> in Phase 4.
+    extension_origin: str = Field(default="", validation_alias="EXTENSION_ORIGIN")
     max_retries: int = 2
     retry_base_delay: float = 1.0
-    max_concurrent_runs: int = 5
+    max_concurrent_runs: int = 2  # each run holds a Chromium
+    max_active_runs: int = 20  # running, queued and paused, across everyone
+    max_active_runs_per_owner: int = 3
+    max_run_seconds: int = 1200  # includes time spent paused
+    llm_timeout_seconds: float = 60.0  # a local model can need 30s just to load
+    runs_per_hour: int = 10
+    uploads_per_hour: int = 10
+    # IDs are free to create, so each address is limited too.
+    ip_multiplier: int = 4
+    retention_days: int = 30
+    privacy_contact: str = (
+        "https://github.com/aadvikchaturvedi/Agentic-Profile-to-Job-Matcher/issues"
+    )
     rate_limit_per_domain: int = 1
     playwright_headless: bool = True
 
@@ -40,6 +59,12 @@ class Settings(BaseSettings):
         env_file=".env",
         extra="ignore",
     )
+
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        origins = (self.frontend_url, self.extension_origin)
+        return [o.strip().rstrip("/") for o in origins if o.strip()]
 
 
 settings = Settings()

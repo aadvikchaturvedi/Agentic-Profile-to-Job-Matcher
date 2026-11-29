@@ -1,43 +1,73 @@
 import json
 import csv
 import io
-import os
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Query
-from sqlmodel import Session, select, desc
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlmodel import Session, col, select, desc
 
+from new.api.ws import manager
+from new.auth import Owner
+from new.config import settings
+from new.data_lifecycle import generation
 from new.db import engine
+from new.event_bridge import make_ws_callback
+from new.limits import rate_limit
 from new.models import Run, Job, RunEvent, JobMatch, RunCreate
+from new.pipeline import Pipeline
+from new.safe_proxy import is_safe_url
+from new.tasks import task_manager
 
 
 def _format_domain(url: str) -> str:
     parsed = urlparse(url)
     if parsed.hostname:
         return parsed.hostname
-    if parsed.scheme == "file":
-        return os.path.basename(parsed.path) or "local file"
     return url
 
-from new.pipeline import Pipeline
-from new.tasks import task_manager
-from new.event_bridge import make_ws_callback
 
 router = APIRouter(prefix="/api/new/runs", tags=["new-runs"])
 
 
-@router.post("", response_model=dict)
-async def create_run(body: RunCreate):
-    try:
-        parsed = urlparse(body.url)
-        if not parsed.scheme or (not parsed.netloc and parsed.scheme != "file"):
-            raise HTTPException(status_code=400, detail="Invalid URL")
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid URL")
+def _owned_run(session: Session, run_id: str, owner: str) -> Run:
+    """404 rather than 403, so other people's run IDs can't be probed."""
+    run = session.get(Run, run_id)
+    if not run or run.owner_id != owner:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+def _csv_safe(value: str) -> str:
+    """Scraped text starting with these would run as a spreadsheet formula."""
+    return f"'{value}" if value.startswith(("=", "+", "-", "@", "\t", "\r")) else value
+
+
+@router.post("", response_model=dict, dependencies=[Depends(rate_limit("runs"))])
+async def create_run(body: RunCreate, owner: Owner):
+    started = generation(owner)
+    if not await is_safe_url(body.url):
+        raise HTTPException(
+            status_code=400, detail="Enter a public http:// or https:// address."
+        )
+
+    # No await between these checks and start_run, so they can't be raced.
+    if generation(owner) != started:
+        raise HTTPException(status_code=409, detail="Your data was deleted. Please try again.")
+    if task_manager.active_count(owner) >= settings.max_active_runs_per_owner:
+        raise HTTPException(
+            status_code=429, detail="You already have several runs in progress. Wait for one to finish.",
+            headers={"Retry-After": "60"},
+        )
+    if task_manager.active_count() >= settings.max_active_runs:
+        raise HTTPException(
+            status_code=503, detail="The service is busy. Please try again in a few minutes.",
+            headers={"Retry-After": "120"},
+        )
 
     with Session(engine) as session:
         filters_str = body.filters if isinstance(body.filters, str) else json.dumps(body.filters)
         run = Run(
+            owner_id=owner,
             url=body.url,
             max_pages=body.max_pages,
             filters=filters_str,
@@ -50,16 +80,16 @@ async def create_run(body: RunCreate):
 
     pipeline = Pipeline()
     pipeline.on_event(make_ws_callback(run_id))
-    task_manager.start_run(run_id, pipeline)
+    task_manager.start_run(run_id, pipeline, owner)
 
     return {"run_id": run_id, "status": "pending", "url": body.url}
 
 
 @router.get("", response_model=list[dict])
-async def list_runs():
+async def list_runs(owner: Owner):
     with Session(engine) as session:
         runs = session.exec(
-            select(Run).order_by(desc(Run.created_at)).limit(50)
+            select(Run).where(Run.owner_id == owner).order_by(desc(Run.created_at)).limit(50)
         ).all()
 
     result = []
@@ -91,11 +121,9 @@ async def list_runs():
 
 
 @router.get("/{run_id}", response_model=dict)
-async def get_run(run_id: str, include_match: bool = Query(False)):
+async def get_run(run_id: str, owner: Owner, include_match: bool = Query(False)):
     with Session(engine) as session:
-        run = session.get(Run, run_id)
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        run = _owned_run(session, run_id, owner)
 
         jobs = session.exec(
             select(Job).where(Job.run_id == run_id)
@@ -104,14 +132,14 @@ async def get_run(run_id: str, include_match: bool = Query(False)):
         events = session.exec(
             select(RunEvent)
             .where(RunEvent.run_id == run_id)
-            .order_by(RunEvent.timestamp)
+            .order_by(col(RunEvent.timestamp))
         ).all()
 
         job_matches = {}
         if include_match:
             matches = session.exec(
                 select(JobMatch).where(
-                    JobMatch.job_id.in_([j.id for j in jobs])
+                    col(JobMatch.job_id).in_([j.id for j in jobs])
                 )
             ).all()
             for m in matches:
@@ -169,32 +197,38 @@ async def get_run(run_id: str, include_match: bool = Query(False)):
 
 
 @router.post("/{run_id}/pause")
-async def pause_run(run_id: str):
+async def pause_run(run_id: str, owner: Owner):
+    with Session(engine) as session:
+        _owned_run(session, run_id, owner)
     if task_manager.pause_run(run_id):
         return {"status": "paused"}
     raise HTTPException(status_code=404, detail="Run not found or not running")
 
 
 @router.post("/{run_id}/resume")
-async def resume_run(run_id: str):
+async def resume_run(run_id: str, owner: Owner):
+    with Session(engine) as session:
+        _owned_run(session, run_id, owner)
     if task_manager.resume_run(run_id):
         return {"status": "resumed"}
     raise HTTPException(status_code=404, detail="Run not found or not paused")
 
 
 @router.post("/{run_id}/stop")
-async def stop_run(run_id: str):
+async def stop_run(run_id: str, owner: Owner):
+    with Session(engine) as session:
+        job_count = _owned_run(session, run_id, owner).job_count
     if task_manager.stop_run(run_id):
+        # Cancelling skips the pipeline's own completion message.
+        await manager.broadcast_complete(run_id, "stopped", job_count)
         return {"status": "stopped"}
     raise HTTPException(status_code=404, detail="Run not found or not running")
 
 
 @router.get("/{run_id}/export")
-async def export_run(run_id: str, format: str = Query("json", pattern="^(csv|json)$")):
+async def export_run(run_id: str, owner: Owner, format: str = Query("json", pattern="^(csv|json)$")):
     with Session(engine) as session:
-        run = session.get(Run, run_id)
-        if not run:
-            raise HTTPException(status_code=404, detail="Run not found")
+        run = _owned_run(session, run_id, owner)
         jobs = session.exec(
             select(Job).where(Job.run_id == run_id)
         ).all()
@@ -226,10 +260,11 @@ async def export_run(run_id: str, format: str = Query("json", pattern="^(csv|jso
     ])
     for j in jobs:
         writer.writerow([
-            j.title, j.company, j.location_type, j.location_raw or "",
+            _csv_safe(j.title), _csv_safe(j.company), j.location_type,
+            _csv_safe(j.location_raw or ""),
             j.salary_min or "", j.salary_max or "", j.currency or "",
             json.dumps(json.loads(j.tech_stack)) if j.tech_stack else "[]",
-            j.confidence, j.source_url,
+            j.confidence, _csv_safe(j.source_url),
         ])
     from fastapi.responses import PlainTextResponse
     return PlainTextResponse(

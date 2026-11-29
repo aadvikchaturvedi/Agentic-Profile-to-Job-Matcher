@@ -8,6 +8,7 @@ class Run(SQLModel, table=True):
     __tablename__ = "runs"
 
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12], primary_key=True)
+    owner_id: str = Field(default="", index=True)
     url: str
     max_pages: int = 3
     filters: str = Field(default="{}", sa_type=Text)
@@ -50,9 +51,9 @@ class RunEvent(SQLModel, table=True):
 
 
 class RunCreate(SQLModel):
-    url: str
-    max_pages: int = 3
-    filters: str = "{}"
+    url: str = Field(max_length=2048)
+    max_pages: int = Field(default=3, ge=1, le=10)
+    filters: str = Field(default="{}", max_length=4096)
 
 
 class RunSummary(SQLModel):
@@ -116,6 +117,7 @@ class Resume(SQLModel, table=True):
     __tablename__ = "resumes"
 
     id: str = Field(default_factory=lambda: uuid.uuid4().hex[:12], primary_key=True)
+    owner_id: str = Field(default="", index=True)
     filename: str = ""
     raw_text: str = Field(default="", sa_type=Text)
     parsed_skills: str = Field(default="[]", sa_type=Text)

@@ -44,11 +44,10 @@ async def init_redis(client=None):
         await client.ping()
     except Exception as e:
         logger.warning(
-            "Redis enabled but unreachable at {} ({}: {}): falling back to "
+            # Never log the URL or the error text: both can contain the password.
+            "Redis enabled but unreachable ({}): falling back to "
             "in-memory token bucket and run gate",
-            settings.redis_url,
             type(e).__name__,
-            e,
         )
         return None
     _client = client

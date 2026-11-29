@@ -1,7 +1,5 @@
 """EmbeddingCache must be a real LRU: reads refresh recency."""
 
-import asyncio
-
 import numpy as np
 
 from new.agents import matching
@@ -82,7 +80,8 @@ async def test_compute_similarity_skips_encoder_on_cached_pair(monkeypatch):
     monkeypatch.setattr(matching, "_embedding_cache", EmbeddingCache(maxsize=16))
 
     agent = MatchingAgent()
-    first = await agent._compute_similarity("resume text", "job text")
-    second = await agent._compute_similarity("resume text", "job text")
+    first = await agent._compute_similarities("resume text", ["job text"])
+    second = await agent._compute_similarities("resume text", ["job text"])
     assert encoder.calls == 1
-    assert abs(first - second) < 1e-9
+    assert abs(first[0] - second[0]) < 1e-9
+    assert (matching._embedding_cache.hits, matching._embedding_cache.misses) == (2, 2)

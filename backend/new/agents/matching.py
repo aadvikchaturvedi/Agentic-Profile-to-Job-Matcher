@@ -3,9 +3,10 @@ import re
 import math
 import hashlib
 import asyncio
+import threading
 from collections import OrderedDict
 from functools import lru_cache
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel
 
 from loguru import logger
@@ -13,6 +14,7 @@ from loguru import logger
 from new.agents.base import BaseAgent, EventCallback
 from new.llm_client import LLMClient as LLMClientImpl
 from new.config import settings
+from new.text_match import has_word, str_list
 
 
 class ScoringSchema(BaseModel):
@@ -29,39 +31,51 @@ SCORING_RUBRIC = (
     "- 6-8: strong overlap, 1-3 notable skill gaps, comparable seniority\n"
     "- 3-5: partial overlap, meaningfully different seniority or missing core requirements\n"
     "- 1-2: different domain/role entirely, resume not a reasonable fit\n"
+    "Return a JSON object with keys: match_score (integer 1-10), matched_skills (list of strings), "
+    "missing_skills (list of strings), improvement_notes (string).\n"
+    "matched_skills: skills the job asks for that the candidate has. "
+    "missing_skills: skills the job asks for that the candidate does NOT have. "
+    "Never list a skill the job does not mention.\n"
     "Respond ONLY with valid JSON. No preamble, no markdown, no code fences."
 )
 
 SCORING_TIMEOUT = 60.0
 
-_EMBEDDER_LOCK = asyncio.Lock()
-_EMBEDDER_INSTANCE = None
-_NUMPY = None
+# The model is not thread-safe: parallel calls crashed the whole process
+# (memory corruption in the Mac GPU backend, hence device="cpu" too).
+_ENCODE_LOCK = threading.Lock()
+_EMBEDDER_INSTANCE: Any = None  # SentenceTransformer, imported lazily
+_NUMPY: Any = None  # numpy module, imported lazily
 _EMBEDDER_ATTEMPTED = False
 
 
 async def _try_load_embedder_background():
     """Attempt to load the embedder in a background task. Doesn't block."""
-    global _EMBEDDER_INSTANCE, _NUMPY, _EMBEDDER_ATTEMPTED
+    global _EMBEDDER_ATTEMPTED
     if _EMBEDDER_ATTEMPTED:
         return
     _EMBEDDER_ATTEMPTED = True
     try:
-        import numpy as np
-        _NUMPY = np
+        await asyncio.to_thread(_load_embedder)
+        logger.info("Embedding model loaded")
+    except Exception as e:
+        logger.warning("Embedding model unavailable, using keywords: {}", type(e).__name__)
 
-        def _load():
-            from sentence_transformers import SentenceTransformer
-            return SentenceTransformer("all-MiniLM-L6-v2")
 
-        loop = asyncio.get_running_loop()
-        model = await asyncio.wait_for(
-            loop.run_in_executor(None, _load),
-            timeout=15.0,
-        )
-        _EMBEDDER_INSTANCE = model
+def _load_embedder() -> None:
+    global _EMBEDDER_INSTANCE, _NUMPY
+    import numpy as np
+    from sentence_transformers import SentenceTransformer
+
+    def load(local_only: bool) -> Any:
+        return SentenceTransformer("all-MiniLM-L6-v2", device="cpu", local_files_only=local_only)
+
+    try:
+        model = load(True)  # from disk, without contacting the model host
     except Exception:
-        pass
+        model = load(False)  # first use: download it
+    _NUMPY = np
+    _EMBEDDER_INSTANCE = model
 
 
 def _has_embedder() -> bool:
@@ -140,38 +154,50 @@ class EmbeddingCache:
 _embedding_cache = EmbeddingCache(maxsize=2048)
 
 
+def _embed_similarities(resume_text: str, job_texts: list[str]) -> list[float]:
+    with _ENCODE_LOCK:
+        texts = list(dict.fromkeys([resume_text, *job_texts]))
+        # Kept locally as well, in case the cache evicts while filling up.
+        vectors = {t: v for t in texts if (v := _embedding_cache.get(t)) is not None}
+        missing = [t for t in texts if t not in vectors]
+        if missing:
+            for text, vector in zip(missing, _EMBEDDER_INSTANCE.encode(missing, normalize_embeddings=True)):
+                vectors[text] = vector.tolist()
+                _embedding_cache.put(text, vectors[text])
+        resume = _NUMPY.array(vectors[resume_text])
+        return [float(_NUMPY.dot(resume, _NUMPY.array(vectors[t]))) for t in job_texts]
+
+
+def check_skills(data: dict, resume_skills: list[str], job_text: str) -> tuple[list[str], list[str]]:
+    """Small models mix these lists up and invent entries, so check every claim:
+    a skill must appear in the job, and whether the candidate has it is a fact."""
+    have = {s.lower(): s for s in resume_skills}
+    text = job_text.lower()
+    claimed = str_list(data.get("matched_skills")) + str_list(data.get("missing_skills"))
+    named = {s.lower(): s for s in [*claimed, *resume_skills] if has_word(s.lower(), text)}
+    return (
+        [have[k] for k in named if k in have],
+        [s for k, s in named.items() if k not in have],
+    )
+
+
 class MatchingAgent(BaseAgent):
     def __init__(
         self,
-        llm_client: LLMClientImpl = None,
-        on_event: EventCallback = None,
+        llm_client: Optional[LLMClientImpl] = None,
+        on_event: Optional[EventCallback] = None,
     ):
         super().__init__("matching", llm_client, on_event)
         self._top_n = 30
 
-    async def _compute_similarity(self, resume_text: str, job_text: str) -> float:
+    async def _compute_similarities(self, resume_text: str, job_texts: list[str]) -> list[float]:
         if _has_embedder():
             try:
-                cached = _embedding_cache.get(job_text)
-                r_cached = _embedding_cache.get(resume_text)
-                if cached is not None and r_cached is not None:
-                    return float(_NUMPY.dot(_NUMPY.array(r_cached), _NUMPY.array(cached)))
-
-                loop = asyncio.get_running_loop()
-                vecs = await loop.run_in_executor(
-                    None,
-                    lambda: _EMBEDDER_INSTANCE.encode(
-                        [resume_text, job_text], normalize_embeddings=True
-                    ),
-                )
-                _embedding_cache.put(resume_text, vecs[0].tolist())
-                _embedding_cache.put(job_text, vecs[1].tolist())
-                return float(_NUMPY.dot(vecs[0], vecs[1]))
-            except Exception:
-                pass
-        r_tokens = _tokenize(resume_text)
-        j_tokens = _tokenize(job_text)
-        return _keyword_overlap(r_tokens, j_tokens)
+                return await asyncio.to_thread(_embed_similarities, resume_text, job_texts)
+            except Exception as e:
+                logger.warning("Embedding failed, using keywords: {}", type(e).__name__)
+        resume_tokens = _tokenize(resume_text)
+        return [_keyword_overlap(resume_tokens, _tokenize(t)) for t in job_texts]
 
     async def _llm_score_job(
         self, resume_profile: dict, job: dict, similarity: float
@@ -191,26 +217,27 @@ class MatchingAgent(BaseAgent):
             f"  Embedding Similarity: {similarity:.3f}\n"
         )
 
-        raw = ""
         for attempt in range(2):  # original + 1 retry
             try:
                 raw = await self.llm_client.complete(prompt, expect_json=True)
                 data = LLMClientImpl.parse_json(raw)
+                matched, missing = check_skills(
+                    data, resume_profile.get("skills", []), f"{job.get('title', '')} {job.get('text_snippet', '')}"
+                )
                 return {
                     "match_score": min(10, max(1, int(data.get("match_score", 5)))),
-                    "matched_skills": data.get("matched_skills", []),
-                    "missing_skills": data.get("missing_skills", []),
-                    "improvement_notes": data.get("improvement_notes", ""),
+                    "matched_skills": matched,
+                    "missing_skills": missing,
+                    "improvement_notes": str(data.get("improvement_notes") or "")[:2000],
                     "reasoning": data.get("reasoning", ""),
                     "llm_scored": True,
                 }
             except Exception as e:
                 logger.error(
-                    "LLM scoring attempt {} failed for job '{}': {} | raw={}",
+                    "LLM scoring attempt {} failed for job '{}': {}",
                     attempt + 1,
                     job.get("title", "Unknown"),
-                    f"{type(e).__name__}: {e}",
-                    repr(raw) if raw else "N/A",
+                    type(e).__name__,
                 )
                 if attempt == 0:
                     prompt = (
@@ -218,8 +245,7 @@ class MatchingAgent(BaseAgent):
                         "Return ONLY the JSON object, no other text.\n\n"
                         + prompt
                     )
-                else:
-                    return None
+        return None
 
     async def run(self, context: dict) -> dict:
         run_id = context.get("run_id", "?")
@@ -248,8 +274,7 @@ class MatchingAgent(BaseAgent):
             logger.warning("MatchingAgent: LLM unavailable at {} — using similarity-only scoring", settings.llm_base_url)
             await self.emit(
                 "progress",
-                "LLM server is not reachable — using similarity-only scoring. "
-                f"(If you want LLM scoring, start Ollama at {settings.llm_base_url})",
+                "LLM server is not reachable — using similarity-only scoring.",
             )
 
         # Fire off background embedder loading (won't block the pipeline)
@@ -288,10 +313,7 @@ class MatchingAgent(BaseAgent):
         ]
 
         try:
-            tasks = [
-                self._compute_similarity(resume_text, jt) for jt in job_texts
-            ]
-            similarities = await asyncio.gather(*tasks)
+            similarities = await self._compute_similarities(resume_text, job_texts)
             scored = sorted(
                 [(similarities[i], i) for i in range(len(similarities))],
                 key=lambda x: x[0],
@@ -316,12 +338,15 @@ class MatchingAgent(BaseAgent):
         )
 
         matches = []
+        failures = 0
         for rank, (sim, idx) in enumerate(scored):
             job = enriched_jobs[idx]
             job_title = job.get("title", "Unknown")
 
-            if rank < llm_count:
+            # After repeated failures stop asking, or an outage would use up the run.
+            if rank < llm_count and failures < 2:
                 result = await self._llm_score_job(resume_profile, job, sim)
+                failures = failures + 1 if result is None else 0
                 if result is None:
                     result = {
                         "match_score": round(1 + 9 * sim, 1),

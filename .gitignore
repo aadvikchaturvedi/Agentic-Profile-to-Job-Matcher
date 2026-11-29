@@ -12,7 +12,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -39,6 +39,8 @@ ActiveEnv.激活/
 .env
 .env.*
 *.env
+!.env.example
+backend/fetch_cookies.json
 secrets.toml
 
 # ==========================================
@@ -75,6 +77,7 @@ frontend-next/out/
 *.db
 logs/
 !requirements.txt
+!constraints.txt
 !README.md
 
 # ==========================================
@@ -98,3 +101,5 @@ Thumbs.db
 .gitignore.env
 .env.local
 *.env
+!.env.example
+*.tsbuildinfo

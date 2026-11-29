@@ -1,0 +1,23 @@
+# Allowlist: nothing enters the build unless named here.
+*
+!requirements.txt
+!constraints.txt
+!docker-entrypoint.sh
+!backend/
+# Then exclude again, at any depth.
+**/.env*
+**/*.env
+**/*cookie*
+**/*.db
+**/*.db-*
+**/*.sqlite*
+**/.git
+**/node_modules
+**/tests
+**/logs
+**/*.log
+**/*.pem
+**/*.key
+**/__pycache__
+**/.mypy_cache
+**/.pytest_cache

@@ -1,4 +1,4 @@
-name: Python CI
+name: CI
 
 on:
   push:
@@ -6,27 +6,59 @@ on:
   pull_request:
     branches: [ "main" ]
 
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+permissions:
+  contents: read
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: pip install -r requirements.txt -c constraints.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m mypy backend/ --ignore-missing-imports
+      - run: python -m pytest -v --tb=short
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-          pip install pytest
+  image:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t api .
 
-      - name: Debug Structure
-        run: ls -R backend/
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend-next
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
 
-      - name: Run tests
-        # Test paths and pythonpath come from [tool.pytest.ini_options] in pyproject.toml
-        run: python -m pytest -v --tb=short
+  extension:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm ci
+      - run: npm test
+      - run: npm run build:extension
+      - run: pip install -c ../constraints.txt pytest playwright python-docx
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest -c /dev/null --rootdir=. tests/test_extension.py
