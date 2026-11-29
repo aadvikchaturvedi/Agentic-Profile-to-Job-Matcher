@@ -2,10 +2,13 @@ import asyncio
 from typing import Optional
 
 from loguru import logger
+from sqlmodel import Session
 
 from new.pipeline import Pipeline
 from new.run_queue import get_queue, get_run_gate, RedisPipelineQueue
 from new.config import settings
+from new.db import engine
+from new.models import Run
 
 
 class TaskManager:
@@ -29,7 +32,7 @@ class TaskManager:
         self._pipelines[run_id] = pipeline
 
         if self._queue and settings.redis_enabled:
-            task = asyncio.create_task(self._start_queued(run_id, pipeline))
+            task = asyncio.create_task(self._start_queued(self._queue, run_id, pipeline))
         else:
             task = asyncio.create_task(self._start_gated(run_id, pipeline))
 
@@ -37,9 +40,11 @@ class TaskManager:
         task.add_done_callback(lambda t: self._tasks.pop(run_id, None))
         logger.info("TaskManager: scheduled run {} (task {})", run_id, id(task))
 
-    async def _start_queued(self, run_id: str, pipeline: Pipeline):
+    async def _start_queued(
+        self, queue: RedisPipelineQueue, run_id: str, pipeline: Pipeline
+    ):
         try:
-            queued = await self._queue.enqueue(run_id)
+            queued = await queue.enqueue(run_id)
             if not queued:
                 logger.info("TaskManager: running {} directly (queue unavailable)", run_id)
                 await pipeline.execute(run_id)
@@ -59,10 +64,20 @@ class TaskManager:
             self._pipelines.pop(run_id, None)
             logger.info("TaskManager: gate released and cleaned up for run {}", run_id)
 
+    @staticmethod
+    def _set_status(run_id: str, status: str) -> None:
+        with Session(engine) as session:
+            run = session.get(Run, run_id)
+            if run and run.status in ("pending", "running", "paused"):
+                run.status = status
+                session.add(run)
+                session.commit()
+
     def pause_run(self, run_id: str) -> bool:
         pipeline = self._pipelines.get(run_id)
         if pipeline:
             pipeline.request_pause()
+            self._set_status(run_id, "paused")
             return True
         return False
 
@@ -70,6 +85,7 @@ class TaskManager:
         pipeline = self._pipelines.get(run_id)
         if pipeline:
             pipeline.request_resume()
+            self._set_status(run_id, "running")
             return True
         return False
 
@@ -82,15 +98,7 @@ class TaskManager:
             task.cancel()
         if pipeline or task:
             # Update DB status
-            from new.db import engine
-            from sqlmodel import Session
-            from new.models import Run
-            with Session(engine) as session:
-                run_obj = session.get(Run, run_id)
-                if run_obj and run_obj.status not in ("completed", "failed"):
-                    run_obj.status = "stopped"
-                    session.add(run_obj)
-                    session.commit()
+            self._set_status(run_id, "stopped")
             return True
         return False
 

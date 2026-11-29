@@ -4,7 +4,7 @@ import math
 import hashlib
 import asyncio
 from functools import lru_cache
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel
 
 from loguru import logger
@@ -34,8 +34,8 @@ SCORING_RUBRIC = (
 SCORING_TIMEOUT = 60.0
 
 _EMBEDDER_LOCK = asyncio.Lock()
-_EMBEDDER_INSTANCE = None
-_NUMPY = None
+_EMBEDDER_INSTANCE: Any = None  # SentenceTransformer, imported lazily
+_NUMPY: Any = None  # numpy module, imported lazily
 _EMBEDDER_ATTEMPTED = False
 
 
@@ -117,8 +117,8 @@ _embedding_cache = EmbeddingCache(maxsize=2048)
 class MatchingAgent(BaseAgent):
     def __init__(
         self,
-        llm_client: LLMClientImpl = None,
-        on_event: EventCallback = None,
+        llm_client: Optional[LLMClientImpl] = None,
+        on_event: Optional[EventCallback] = None,
     ):
         super().__init__("matching", llm_client, on_event)
         self._top_n = 30
@@ -165,7 +165,6 @@ class MatchingAgent(BaseAgent):
             f"  Embedding Similarity: {similarity:.3f}\n"
         )
 
-        raw = ""
         for attempt in range(2):  # original + 1 retry
             try:
                 raw = await self.llm_client.complete(prompt, expect_json=True)
@@ -180,11 +179,10 @@ class MatchingAgent(BaseAgent):
                 }
             except Exception as e:
                 logger.error(
-                    "LLM scoring attempt {} failed for job '{}': {} | raw={}",
+                    "LLM scoring attempt {} failed for job '{}': {}",
                     attempt + 1,
                     job.get("title", "Unknown"),
-                    f"{type(e).__name__}: {e}",
-                    repr(raw) if raw else "N/A",
+                    type(e).__name__,
                 )
                 if attempt == 0:
                     prompt = (
@@ -192,8 +190,7 @@ class MatchingAgent(BaseAgent):
                         "Return ONLY the JSON object, no other text.\n\n"
                         + prompt
                     )
-                else:
-                    return None
+        return None
 
     async def run(self, context: dict) -> dict:
         run_id = context.get("run_id", "?")
@@ -222,8 +219,7 @@ class MatchingAgent(BaseAgent):
             logger.warning("MatchingAgent: LLM unavailable at {} — using similarity-only scoring", settings.llm_base_url)
             await self.emit(
                 "progress",
-                "LLM server is not reachable — using similarity-only scoring. "
-                f"(If you want LLM scoring, start Ollama at {settings.llm_base_url})",
+                "LLM server is not reachable — using similarity-only scoring.",
             )
 
         # Fire off background embedder loading (won't block the pipeline)

@@ -50,7 +50,7 @@ class RedisPipelineQueue:
         if not self._redis or not settings.redis_enabled:
             return 0
         try:
-            return await self.llen(settings.redis_queue_key)
+            return await self._redis.llen(settings.redis_queue_key)
         except Exception:
             return 0
 

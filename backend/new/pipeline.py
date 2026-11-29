@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Optional
 from urllib.parse import urlparse
 
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from new.db import engine
 from new.models import Run, Job, RunEvent
@@ -32,8 +32,8 @@ class Pipeline:
         self.rate_limiter = DomainRateLimiter(settings.rate_limit_per_domain)
         self._event_handlers: list[EventCallback] = []
         self._stop_requested = False
-        self._paused = False
-        self._pause_cond = asyncio.Condition()
+        self._unpaused = asyncio.Event()
+        self._unpaused.set()
 
     def on_event(self, handler: EventCallback):
         self._event_handlers.append(handler)
@@ -60,9 +60,7 @@ class Pipeline:
         async def callback(agent: str, status: str, message: str):
             if self._stop_requested:
                 return
-            async with self._pause_cond:
-                while self._paused:
-                    await self._pause_cond.wait()
+            await self._unpaused.wait()
             await self._emit(agent, status, message)
             await self._save_event(run_id, agent, status, message)
 
@@ -70,16 +68,16 @@ class Pipeline:
 
     def request_stop(self):
         self._stop_requested = True
-        self._paused = False
+        self._unpaused.set()
 
     def request_pause(self):
-        self._paused = True
+        self._unpaused.clear()
 
     def request_resume(self):
-        self._paused = False
+        self._unpaused.set()
 
     async def _retry_agent(self, agent: BaseAgent, context: dict, name: str) -> dict:
-        last_error = None
+        last_error = ""
         for attempt in range(1 + settings.max_retries):
             if self._stop_requested:
                 return {"error": "Stopped", "_stopped": True}
@@ -123,6 +121,7 @@ class Pipeline:
             session.add(run_obj)
             session.commit()
             run_url = run_obj.url
+            run_owner = run_obj.owner_id
             run_max_pages = run_obj.max_pages
 
         logger.info("Run {} starting — url={} max_pages={}", run_id, run_url, run_max_pages)
@@ -235,7 +234,9 @@ class Pipeline:
             match_result = {}
             with Session(engine) as session:
                 active_resume = session.exec(
-                    select(Resume).where(Resume.is_active == True)
+                    select(Resume).where(
+                        col(Resume.is_active).is_(True), Resume.owner_id == run_owner
+                    )
                 ).first()
 
             if active_resume:

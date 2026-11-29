@@ -34,12 +34,10 @@ class LLMClient:
                 )
                 response.raise_for_status()
                 content = response.json()["choices"][0]["message"]["content"]
-                logger.debug(f"[LLMClient] raw response: {content[:300]}")
                 return content
             except httpx.HTTPStatusError as e:
-                logger.error(
-                    f"[LLMClient] HTTP {e.response.status_code}: {e.response.text[:300]}"
-                )
+                # Response bodies can echo resume text, so log only the status.
+                logger.error(f"[LLMClient] HTTP {e.response.status_code}")
                 raise
             except Exception as e:
                 logger.error(f"[LLMClient] request failed: {e}")

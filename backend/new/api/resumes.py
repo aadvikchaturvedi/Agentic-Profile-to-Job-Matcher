@@ -1,12 +1,16 @@
+import asyncio
 import json
 import re
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form
-from sqlmodel import Session, select
+from fastapi import APIRouter, HTTPException, UploadFile, File
+from sqlmodel import Session, col, select
 
 from new.db import engine
-from new.models import Resume
+from new.auth import Owner
+from new.middleware import MAX_UPLOAD_BYTES, TOO_LARGE
+from new.models import JobMatch, Resume
+from new.resume_files import UnsupportedFile, extract_text
 from new.llm_client import LLMClient
 
 router = APIRouter(prefix="/api/new/resumes", tags=["new-resumes"])
@@ -85,55 +89,35 @@ def _fallback_parse(text: str) -> dict:
     }
 
 
-async def _extract_text_from_file(file: UploadFile) -> str:
-    content = await file.read()
-    if file.filename and file.filename.lower().endswith(".pdf"):
-        import io
-        from pypdf import PdfReader
-        reader = PdfReader(io.BytesIO(content))
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
-    return content.decode("utf-8", errors="replace")
-
-
 @router.post("", response_model=dict)
-async def upload_resume(file: UploadFile = File(...)):
+async def upload_resume(owner: Owner, file: UploadFile = File(...)):
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
 
-    allowed_types = {
-        "application/pdf",
-        "text/plain",
-        "application/msword",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    }
-    if file.content_type and file.content_type not in allowed_types:
-        raise HTTPException(
-            status_code=400,
-            detail="Only PDF, text, and Word documents are supported.",
-        )
-
+    content = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail=TOO_LARGE)
     try:
-        raw_text = await _extract_text_from_file(file)
-    except UnicodeDecodeError:
-        raise HTTPException(
-            status_code=400,
-            detail="Could not extract text from file",
-        )
+        # Parsing is CPU-bound; keep it off the event loop.
+        raw_text = await asyncio.to_thread(extract_text, file.filename, content)
+    except UnsupportedFile as e:
+        raise HTTPException(status_code=415, detail=str(e))
     if not raw_text.strip():
         raise HTTPException(status_code=400, detail="Could not extract text from file")
 
     parsed = await _parse_resume_text(raw_text)
 
     with Session(engine) as session:
-        # Deactivate all existing resumes
-        existing = session.exec(select(Resume)).all()
+        # Deactivate this owner's existing resumes
+        existing = session.exec(select(Resume).where(Resume.owner_id == owner)).all()
         for r in existing:
             r.is_active = False
             session.add(r)
 
         resume = Resume(
-            filename=file.filename,
-            raw_text=raw_text[:50000],
+            owner_id=owner,
+            filename=file.filename[:255],
+            raw_text=raw_text,
             parsed_skills=json.dumps(parsed.get("skills", [])),
             years_experience=parsed.get("years_experience"),
             seniority_level=parsed.get("seniority_level"),
@@ -157,10 +141,10 @@ async def upload_resume(file: UploadFile = File(...)):
 
 
 @router.get("/active", response_model=Optional[dict])
-async def get_active_resume():
+async def get_active_resume(owner: Owner):
     with Session(engine) as session:
         resume = session.exec(
-            select(Resume).where(Resume.is_active == True)
+            select(Resume).where(col(Resume.is_active).is_(True), Resume.owner_id == owner)
         ).first()
     if not resume:
         return None
@@ -178,11 +162,14 @@ async def get_active_resume():
 
 
 @router.delete("/{resume_id}")
-async def delete_resume(resume_id: str):
+async def delete_resume(resume_id: str, owner: Owner):
     with Session(engine) as session:
         resume = session.get(Resume, resume_id)
-        if not resume:
+        if not resume or resume.owner_id != owner:
             raise HTTPException(status_code=404, detail="Resume not found")
+        # Matches are derived from the resume, so they go with it.
+        for m in session.exec(select(JobMatch).where(JobMatch.resume_id == resume_id)):
+            session.delete(m)
         session.delete(resume)
         session.commit()
     return {"status": "deleted"}

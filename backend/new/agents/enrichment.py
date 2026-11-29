@@ -1,3 +1,5 @@
+from typing import Optional
+
 import re
 import json
 from loguru import logger
@@ -43,8 +45,8 @@ CURRENCY_MAP = {
 class EnrichmentAgent(BaseAgent):
     def __init__(
         self,
-        llm_client: LLMClientImpl = None,
-        on_event: EventCallback = None,
+        llm_client: Optional[LLMClientImpl] = None,
+        on_event: Optional[EventCallback] = None,
     ):
         super().__init__("enrichment", llm_client, on_event)
 

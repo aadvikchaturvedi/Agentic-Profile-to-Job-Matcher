@@ -1,3 +1,5 @@
+from typing import Optional
+
 from bs4 import BeautifulSoup
 from loguru import logger
 from new.agents.base import BaseAgent, LLMClient, EventCallback
@@ -20,8 +22,8 @@ TITLE_INDICATORS = [
 class ParserAgent(BaseAgent):
     def __init__(
         self,
-        llm_client: LLMClientImpl = None,
-        on_event: EventCallback = None,
+        llm_client: Optional[LLMClientImpl] = None,
+        on_event: Optional[EventCallback] = None,
     ):
         super().__init__("parser", llm_client, on_event)
 
@@ -34,8 +36,8 @@ class ParserAgent(BaseAgent):
             text = el.get_text(separator=" ", strip=True)
             if len(text) < 30 or len(text) > 3000:
                 continue
-            class_str = " ".join(el.get("class", [])).lower() if el.get("class") else ""
-            id_str = (el.get("id", "") or "").lower()
+            class_str = " ".join(el.get_attribute_list("class")).lower()
+            id_str = " ".join(el.get_attribute_list("id")).lower()
             combined = class_str + " " + id_str
 
             if not any(
@@ -45,7 +47,7 @@ class ParserAgent(BaseAgent):
                 continue
 
             links = el.find_all("a", href=True)
-            link = links[0]["href"] if links else ""
+            link = str(links[0]["href"]) if links else ""
             title_el = el.find(["h2", "h3", "h4", "a", "strong", "span"])
             title = title_el.get_text(strip=True) if title_el else ""
             if not title or not any(ti in title.lower() for ti in TITLE_INDICATORS):

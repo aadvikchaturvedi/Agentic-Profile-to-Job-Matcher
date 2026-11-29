@@ -21,6 +21,12 @@ class Settings(BaseSettings):
         validation_alias="GROQ_API_KEY"
     )
     llm_provider: str = "ollama"
+    # Browser origins allowed to call the API.
+    frontend_url: str = Field(
+        default="http://localhost:3000", validation_alias="FRONTEND_URL"
+    )
+    # Placeholder: set to chrome-extension://<extension-id> in Phase 4.
+    extension_origin: str = Field(default="", validation_alias="EXTENSION_ORIGIN")
     max_retries: int = 2
     retry_base_delay: float = 1.0
     max_concurrent_runs: int = 5
@@ -40,6 +46,12 @@ class Settings(BaseSettings):
         env_file=".env",
         extra="ignore",
     )
+
+
+    @property
+    def allowed_origins(self) -> list[str]:
+        origins = (self.frontend_url, self.extension_origin)
+        return [o.strip().rstrip("/") for o in origins if o.strip()]
 
 
 settings = Settings()

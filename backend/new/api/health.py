@@ -20,7 +20,7 @@ def _check_db() -> bool:
     """Run a trivial query to confirm the database is reachable."""
     try:
         with Session(engine) as session:
-            session.exec(text("SELECT 1")).first()
+            session.connection().execute(text("SELECT 1")).first()
         return True
     except Exception as e:
         logger.error(f"[Health] DB health check failed: {e}")

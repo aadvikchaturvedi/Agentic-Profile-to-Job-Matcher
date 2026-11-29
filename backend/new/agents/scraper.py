@@ -1,42 +1,56 @@
+from __future__ import annotations
+
 import asyncio
 import re
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlparse, urljoin
 from loguru import logger
 from new.agents.base import BaseAgent, LLMClient, EventCallback
 from new.rate_limiter import DomainRateLimiter
 from new.config import settings
+from new.safe_proxy import is_safe_url, start_proxy
+
+if TYPE_CHECKING:
+    from playwright.async_api import Browser, BrowserContext, Playwright
 
 
 class ScraperAgent(BaseAgent):
     def __init__(
         self,
-        llm_client: LLMClient = None,
-        on_event: EventCallback = None,
-        rate_limiter: DomainRateLimiter = None,
+        llm_client: Optional[LLMClient] = None,
+        on_event: Optional[EventCallback] = None,
+        rate_limiter: Optional[DomainRateLimiter] = None,
     ):
         super().__init__("scraper", llm_client, on_event)
         self.rate_limiter = rate_limiter or DomainRateLimiter(
             settings.rate_limit_per_domain
         )
-        self._browser = None
-        self._context = None
+        self._playwright: Optional[Playwright] = None
+        self._browser: Optional[Browser] = None
+        self._context: Optional[BrowserContext] = None
+        self._proxy: Optional[asyncio.Server] = None
 
-    async def _ensure_browser(self):
-        if self._browser is None:
+    async def _ensure_browser(self) -> BrowserContext:
+        if self._context is None:
             from playwright.async_api import async_playwright
 
+            self._proxy, proxy_url = await start_proxy()
             self._playwright = await async_playwright().start()
             self._browser = await self._playwright.chromium.launch(
-                headless=settings.playwright_headless
+                headless=settings.playwright_headless,
+                # "<-loopback>" stops Chromium skipping the proxy for localhost.
+                proxy={"server": proxy_url, "bypass": "<-loopback>"},
+                args=["--force-webrtc-ip-handling-policy=disable_non_proxied_udp"],
             )
             self._context = await self._browser.new_context(
                 user_agent=(
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/120.0.0.0 Safari/537.36"
-                )
+                ),
+                service_workers="block",
             )
+        return self._context
 
     async def _extract_links(self, html: str, base_url: str) -> list[str]:
         links = set()
@@ -55,9 +69,12 @@ class ScraperAgent(BaseAgent):
         returns ``(None, None)`` without raising so the agent pipeline
         can degrade gracefully.
         """
+        if not await is_safe_url(url):
+            logger.warning("[AGENT:ScraperAgent] refused non-public url")
+            return None, None
         await self.rate_limiter.wait(url)
-        await self._ensure_browser()
-        page = await self._context.new_page()
+        context = await self._ensure_browser()
+        page = await context.new_page()
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             await asyncio.sleep(1)
@@ -101,8 +118,8 @@ class ScraperAgent(BaseAgent):
             return {"pages": [], "error": "No URL provided"}
 
         await self.emit("started", f"Starting scraper for {url}")
-        pages = []
-        errors = []
+        pages: list[dict] = []
+        errors: list[str] = []
 
         try:
             content, final_url = await self._scrape_page(url)
@@ -172,5 +189,7 @@ class ScraperAgent(BaseAgent):
     async def cleanup(self):
         if self._browser:
             await self._browser.close()
-        if hasattr(self, "_playwright"):
+        if self._playwright:
             await self._playwright.stop()
+        if self._proxy:
+            self._proxy.close()

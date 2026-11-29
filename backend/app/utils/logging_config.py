@@ -15,6 +15,7 @@ def setup_logging() -> None:
         ),
         level="INFO",
         colorize=True,
+        diagnose=False,  # tracebacks must not include local values (resume text)
     )
 
     logger.add(
@@ -23,6 +24,7 @@ def setup_logging() -> None:
         retention="7 days",
         format="{time:YYYY-MM-DD HH:mm:ss} | {level: <7} | {name}:{function} | {message}",
         level="DEBUG",
+        diagnose=False,
     )
 
     logger.info("Logging configured")

@@ -12,7 +12,7 @@ class TokenBucket:
     def __init__(self, rate: float = 1.0, burst: int = 3):
         self.rate = rate
         self.burst = burst
-        self.tokens = burst
+        self.tokens = float(burst)
         self.last_refill = time.monotonic()
         self._lock = asyncio.Lock()
 

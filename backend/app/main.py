@@ -1,4 +1,3 @@
-import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -6,7 +5,10 @@ from fastapi.responses import JSONResponse
 from loguru import logger
 
 from app.utils.logging_config import setup_logging
+from new.auth import CLIENT_ID_HEADER
+from new.config import settings
 from new.db import init_db
+from new.middleware import BodyLimitMiddleware, SecurityHeadersMiddleware
 from new.api.runs import router as new_runs_router
 from new.api.health import router as new_health_router
 from new.api.ws import router as new_ws_router
@@ -31,17 +33,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-origins = [
-    "http://localhost:3000",
-    os.getenv("FRONTEND_URL", ""),
-]
+app.add_middleware(BodyLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.allowed_origins,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type", CLIENT_ID_HEADER],
 )
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 @app.exception_handler(HTTPException)
