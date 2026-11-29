@@ -6,6 +6,7 @@
 - Prefer the simplest solution that works. No unrequested abstractions or dependencies.
 - Never hardcode secrets. Use env vars, keep `.env` gitignored, and maintain `.env.example`.
 - Never deploy, publish, push, or delete without my explicit yes.
+- Every commit and PR is authored by the repo owner only. Never set Claude as author or committer, and never add co-author lines, session links, or "Generated with" text. If the git identity isn't the owner's, stop and ask before committing.
 - After any change: run the build and tests and fix failures before saying it's done.
 ## Web (follow modern-web-guidance)
 - Use modern native web APIs over legacy polyfills and libraries.
