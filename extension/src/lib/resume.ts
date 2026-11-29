@@ -2,6 +2,7 @@ import { findSkills } from "./skills.ts";
 import type { Profile } from "./types.ts";
 
 export const MAX_BYTES = 10 * 1024 * 1024;
+const PDF_TIMEOUT_MS = 30000;
 const MAX_CHARS = 100_000;
 
 /** An error whose message is written for the user. */
@@ -27,7 +28,11 @@ async function pdfText(bytes: Uint8Array): Promise<string> {
   const worker = await import("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url");
   pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
   const task = pdfjs.getDocument({ data: bytes, useSystemFonts: true, disableFontFace: true, useWasm: false, stopAtErrors: false });
-  try {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ResumeError("This PDF took too long to read. Try saving it again, or use DOCX or TXT.")), PDF_TIMEOUT_MS);
+  });
+  const read = async () => {
     const pdf = await task.promise;
     let out = "";
     for (let n = 1; n <= Math.min(pdf.numPages, 50) && out.length < MAX_CHARS; n++) {
@@ -36,13 +41,18 @@ async function pdfText(bytes: Uint8Array): Promise<string> {
       out += "\n";
     }
     return out;
+  };
+  try {
+    return await Promise.race([read(), timeout]);
   } catch (e) {
     if (e instanceof Error && e.name === "PasswordException") {
       throw new ResumeError("This PDF is password protected. Save a copy without a password and try again.");
     }
     throw e;
   } finally {
-    await task.destroy();
+    clearTimeout(timer);
+    // Not awaited: a stuck worker may never answer.
+    void task.destroy().catch(() => {});
   }
 }
 

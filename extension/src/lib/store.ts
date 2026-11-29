@@ -24,6 +24,12 @@ export async function saveScans(scans: Scan[]): Promise<Scan[]> {
     jobs: s.jobs.map((j) => ({ ...j, text: j.text.slice(0, KEEP_TEXT) })),
   }));
   await chrome.storage.local.set({ scans: kept });
+  // Another window may have deleted everything while this was being saved.
+  const { profile } = await chrome.storage.local.get("profile");
+  if (!profile) {
+    await chrome.storage.local.remove("scans");
+    return [];
+  }
   return kept;
 }
 

@@ -1,7 +1,9 @@
 import { findSkillsWith } from "./skills.ts";
 import type { Job, Match, Profile, RawJob } from "./types.ts";
 
-const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max) : "");
+// Direction-changing and invisible characters can make text read as something else.
+const DISGUISE = /[\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g;
+const str = (v: unknown, max: number) => (typeof v === "string" ? v.slice(0, max).replace(DISGUISE, "") : "");
 
 /** Never trust a page: keep only known fields, of known types and sizes. */
 export function cleanJobs(input: unknown): RawJob[] {
@@ -18,6 +20,8 @@ export function cleanJobs(input: unknown): RawJob[] {
 export function safeUrl(value: unknown): string {
   try {
     const u = new URL(str(value, 2000));
+    // "https://google.com:x@evil.example" goes to evil.example, so show that.
+    u.username = u.password = "";
     return u.protocol === "https:" || u.protocol === "http:" ? u.href : "";
   } catch {
     return "";

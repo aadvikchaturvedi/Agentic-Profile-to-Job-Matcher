@@ -19,6 +19,8 @@ ROOT = pathlib.Path(__file__).parent
 DIST = ROOT.parent / "dist"
 CV = "Jane Doe\nSenior Software Engineer, Acme | 2016 - 2024\nSkills: Python, Django, Docker, PostgreSQL, AWS\n"
 
+SERVED: list[str] = []
+
 # Logged by test builds of Chromium, which have no built-in AI model.
 NO_MODEL = "Unable to create a text session"
 
@@ -40,6 +42,7 @@ PAGES = {
     "hostile": "<ul>" + CARD.format(t="=cmd|' /C calc'!A0 Engineer", c="<b>@Evil</b>", l="x", u="javascript:alert(1)")
         + CARD.format(t="&lt;img src=x onerror=alert(1)&gt; Developer", c="C", l="y", u="data:text/html,x") + "</ul>"
         + "<script>Array.prototype.map=()=>{throw 1};window.fetch=()=>{throw 1};Element.prototype.querySelectorAll=()=>{throw 1}</script>",
+    "disguise": "<ul>" + CARD.format(t="Data Engineer\u202egnp", c="C", l="x", u="https://google.com:pw@evil.example/a") + CARD.format(t="Web Developer", c="D", l="y", u="/b") + "</ul>",
     "many": "<ul>" + "".join(CARD.format(t=f"Engineer {i}", c="C", l="x", u=f"/m/{i}") for i in range(250)) + "</ul>",
     "huge": "<div>" * 300 + "x" * 2_000_000 + "</div>" * 300 + "<ul>" + "".join(f"<li>word {i} text text text</li>" for i in range(20000)) + "</ul>",
 }
@@ -49,6 +52,7 @@ PAGES = {
 def site():
     class H(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
+            SERVED.append(self.path)
             name = self.path.strip("/").split("?")[0]
             if name == "sample":
                 body = (ROOT.parents[1] / "backend/tests/sample_jobs.html").read_text()
@@ -120,6 +124,8 @@ def launch(tmp_path, site):
         def go(real=False, **kw):
             d = tmp_path / f"ext{len(open_ctx)}"
             shutil.copytree(DIST, d)
+            # Stands in for the PDF worker in the test that nothing can send data out.
+            (d / "probe-worker.js").write_text("const B = location.hash.slice(1); fetch(B).then(() => postMessage('SENT'), () => postMessage('blocked'));")
             if not real:
                 m = json.loads((d / "manifest.json").read_text())
                 m["host_permissions"] = ["http://127.0.0.1/*"]
@@ -557,3 +563,89 @@ def test_icon_click_handler(launch):
         return [opened, (await chrome.storage.session.get('scanRequest')).scanRequest];
     }""")
     assert out[0] == {"windowId": 3} and out[1]["tabId"] == 7 and out[1]["windowId"] == 3
+
+
+# --- Found by the security audit
+
+def test_not_available_in_incognito():
+    assert json.loads((DIST / "manifest.json").read_text())["incognito"] == "not_allowed"
+
+
+def test_page_address_is_saved_without_its_fragment(ext):
+    p = ext.panel()
+    ext.onboard(p)
+    ext.scan(p, "sample#access_token=SECRET")
+    assert "SECRET" not in json.dumps(ext.sw.evaluate("chrome.storage.local.get()"))
+
+
+def test_links_and_titles_cannot_disguise_themselves(ext):
+    p = ext.panel()
+    ext.onboard(p)
+    ext.scan(p, "disguise")
+    card = p.locator(".card").filter(has_text="Data Engineer")
+    assert card.locator("a").get_attribute("href") == "https://evil.example/a"
+    assert "\u202e" not in card.inner_text()
+
+
+def test_pdf_that_never_finishes_is_given_up_on(ext):
+    p = ext.panel()
+    p.get_by_role("button", name="Add your resume").wait_for()
+    p.evaluate("""() => {
+        const W = Worker, t = setTimeout;
+        window.Worker = class extends W { postMessage(m, x) { if (m?.action !== 'GetDocRequest') super.postMessage(m, x); } };
+        window.setTimeout = (f, ms, ...a) => t(f, ms === 30000 ? 300 : ms, ...a);
+    }""")
+    p.set_input_files("input[type=file]", {"name": "x.pdf", "mimeType": "", "buffer": b"%PDF-1.7\n1 0 obj<<>>endobj"})
+    p.get_by_role("alert").get_by_text("took too long").wait_for(timeout=5000)
+    p.get_by_role("button", name="Add your resume").wait_for()
+
+
+def test_slow_save_in_another_window_cannot_undo_a_delete(ext):
+    a = ext.panel()
+    ext.onboard(a)
+    b = ext.panel()
+    b.get_by_role("button", name="Scan this page").wait_for()
+    b.evaluate("""() => { const s = chrome.storage.local.set.bind(chrome.storage.local);
+        chrome.storage.local.set = async (v) => { if (v.scans) { window.__saving = 1; await new Promise(r => setTimeout(r, 1500)); } return s(v); }; }""")
+    tab = ext.ctx.new_page()
+    tab.goto(ext.site + "/sample")
+    # Only window B may take this request, or A would save it straight away.
+    a.evaluate("() => { chrome.storage.session.get = async () => ({}); }")
+    b.evaluate("""async (url) => { const t = (await chrome.tabs.query({})).find(t => t.url === url);
+        window.__tab = t.id; }""", tab.url)
+    b.evaluate("() => { const q = chrome.tabs.query; chrome.tabs.query = async () => [{id: window.__tab}]; }")
+    b.get_by_role("button", name="Scan this page").click()
+    for _ in range(50):  # the panel's CSP blocks wait_for_function's polling
+        if b.evaluate("() => !!window.__saving"):
+            break
+        b.wait_for_timeout(50)
+    assert b.evaluate("() => !!window.__saving")
+    a.get_by_role("button", name="Settings").click()
+    a.get_by_role("button", name="Delete my data").click()
+    a.get_by_role("button", name="Delete everything").click()
+    a.get_by_role("heading", name="Find the jobs that fit you").wait_for()
+    a.wait_for_timeout(2200)
+    assert ext.sw.evaluate("chrome.storage.local.get()") == {}
+
+
+def test_no_code_path_can_send_data_out(ext):
+    """Even code running inside the panel, a worker or the service worker."""
+    p = ext.panel()
+    p.get_by_role("button", name="Get started").wait_for()
+    worker = "fetch(B).then(() => 'SENT', () => 'blocked').then(a => { try { const x = new XMLHttpRequest(); x.open('GET', B, false); x.send(); a = 'SENT'; } catch {} postMessage(a); })"
+    out = p.evaluate("""async ([B, code]) => {
+        const r = {};
+        try { await fetch(B); r.fetch = 'SENT'; } catch { r.fetch = 'blocked'; }
+        r.image = await new Promise(d => { const i = new Image(); i.onload = () => d('SENT'); i.onerror = () => d('blocked'); i.src = B; });
+        r.frame = await new Promise(d => { const f = document.createElement('iframe'); f.src = B; document.body.append(f); setTimeout(() => d('done'), 400); });
+        navigator.sendBeacon(B, 'x');
+        r.blobWorker = await new Promise(d => { const w = new Worker(URL.createObjectURL(new Blob([`const B = ${JSON.stringify(B)};` + code])));
+            w.onmessage = e => d(e.data); w.onerror = () => d('blocked'); setTimeout(() => d('blocked'), 3000); });
+        r.fileWorker = await new Promise(d => { const w = new Worker('probe-worker.js#' + B);
+            w.onmessage = e => d(e.data); w.onerror = () => d('missing'); setTimeout(() => d('no reply'), 3000); });
+        return r;
+    }""", [ext.site + "/leak", worker])
+    sw = ext.sw.evaluate("async B => { try { await fetch(B); return 'SENT'; } catch { return 'blocked'; } }", ext.site + "/leak")
+    assert (out["fetch"], out["image"], out["blobWorker"], out["fileWorker"], sw) == ("blocked",) * 5
+    ext.logs.clear()  # the blocked attempts are logged by Chromium
+    assert "/leak" not in SERVED

@@ -5,6 +5,7 @@
   "version": "1.0.0",
   "description": "See how well each job on the page matches your resume. Private: everything stays on your computer.",
   "minimum_chrome_version": "123",
+  "incognito": "not_allowed",
   "permissions": ["activeTab", "scripting", "sidePanel", "storage"],
   "background": { "service_worker": "background.js", "type": "module" },
   "side_panel": { "default_path": "sidepanel.html" },

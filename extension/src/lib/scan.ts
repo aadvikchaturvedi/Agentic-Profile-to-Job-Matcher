@@ -40,7 +40,8 @@ export async function scanTab(tabId: number, profile: Profile): Promise<Scan> {
   const page = (result ?? {}) as { url?: unknown; title?: unknown; jobs?: unknown };
   return {
     id: crypto.randomUUID(),
-    url: safeUrl(page.url),
+    // Fragments can hold sign-in tokens, and aren't needed.
+    url: safeUrl(page.url).split("#")[0],
     title: typeof page.title === "string" ? page.title.slice(0, 200) : "",
     at: Date.now(),
     jobs: buildJobs(cleanJobs(page.jobs), profile),
