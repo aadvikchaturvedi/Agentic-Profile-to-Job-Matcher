@@ -4,6 +4,7 @@ import math
 import hashlib
 import asyncio
 import threading
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Any, Optional
 from pydantic import BaseModel
@@ -99,30 +100,55 @@ def _make_cache_key(text_a: str, text_b: str) -> str:
 
 
 class EmbeddingCache:
-    """LRU cache for computed embeddings, keyed by text hash."""
+    """LRU cache for computed embeddings, keyed by text hash.
+
+    A hit moves the entry to the most-recently-used end, so the entry evicted
+    at capacity is always the one that was read or written longest ago.
+    """
 
     def __init__(self, maxsize: int = 2048):
-        self._cache: dict[str, list[float]] = {}
+        self._cache: OrderedDict[str, list[float]] = OrderedDict()
         self._maxsize = maxsize
-        self._order: list[str] = []
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def _key(text: str) -> str:
+        return hashlib.sha256(text.encode()).hexdigest()
 
     def get(self, text: str) -> Optional[list[float]]:
-        key = hashlib.sha256(text.encode()).hexdigest()
-        return self._cache.get(key)
+        key = self._key(text)
+        vector = self._cache.get(key)
+        if vector is None:
+            self.misses += 1
+            return None
+        self._cache.move_to_end(key)
+        self.hits += 1
+        return vector
 
     def put(self, text: str, vector: list[float]):
-        key = hashlib.sha256(text.encode()).hexdigest()
+        if self._maxsize <= 0:
+            return
+        key = self._key(text)
         if key in self._cache:
-            self._order.remove(key)
+            self._cache.move_to_end(key)
         elif len(self._cache) >= self._maxsize:
-            oldest = self._order.pop(0)
-            self._cache.pop(oldest, None)
+            self._cache.popitem(last=False)
         self._cache[key] = vector
-        self._order.append(key)
+
+    def clear(self):
+        self._cache.clear()
+        self.hits = 0
+        self.misses = 0
 
     @property
     def size(self) -> int:
         return len(self._cache)
+
+    @property
+    def hit_rate(self) -> float:
+        total = self.hits + self.misses
+        return self.hits / total if total else 0.0
 
 
 _embedding_cache = EmbeddingCache(maxsize=2048)
@@ -131,9 +157,9 @@ _embedding_cache = EmbeddingCache(maxsize=2048)
 def _embed_similarities(resume_text: str, job_texts: list[str]) -> list[float]:
     with _ENCODE_LOCK:
         texts = list(dict.fromkeys([resume_text, *job_texts]))
-        missing = [t for t in texts if _embedding_cache.get(t) is None]
         # Kept locally as well, in case the cache evicts while filling up.
         vectors = {t: v for t in texts if (v := _embedding_cache.get(t)) is not None}
+        missing = [t for t in texts if t not in vectors]
         if missing:
             for text, vector in zip(missing, _EMBEDDER_INSTANCE.encode(missing, normalize_embeddings=True)):
                 vectors[text] = vector.tolist()

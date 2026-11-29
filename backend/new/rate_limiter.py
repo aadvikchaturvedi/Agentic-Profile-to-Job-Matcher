@@ -1,9 +1,12 @@
 import asyncio
 import time
 import json
+import uuid
 from collections import defaultdict
 from typing import Optional
 from urllib.parse import urlparse
+
+from loguru import logger
 
 from new.config import settings
 
@@ -48,51 +51,112 @@ class DomainRateLimiter:
 
 
 class RedisTokenBucket:
-    """Redis-backed distributed token bucket for rate limiting.
+    """Redis-backed distributed sliding-window rate limiter.
 
-    Uses Redis sorted sets to track request timestamps for sliding-window
-    rate limiting. Falls back to in-memory token bucket if Redis is unavailable.
+    Keeps one sorted set of request timestamps per key and admits at most
+    ``max_requests`` per ``window`` seconds across every process sharing the
+    Redis instance. Falls back to the in-memory token bucket if Redis is not
+    configured or a Redis call fails.
     """
 
-    def __init__(self, redis_client=None):
+    def __init__(
+        self,
+        redis_client=None,
+        max_requests: Optional[int] = None,
+        window: float = 60.0,
+        local: Optional[TokenBucket] = None,
+    ):
         self._redis = redis_client
-        self._local = TokenBucket(
+        self._max_requests = (
+            max_requests if max_requests is not None else settings.llm_rate_per_minute
+        )
+        self._window = window
+        self._local = local or TokenBucket(
             rate=settings.llm_rate_per_minute / 60.0,
             burst=settings.llm_burst_size,
         )
+        self._warned = False
+
+    async def _try_admit(self, key: str) -> float:
+        """Admit one request now (returns 0.0) or return seconds to wait."""
+        now = time.time()
+        member = f"{now:.6f}:{uuid.uuid4().hex}"
+        # Add first, then count, inside one MULTI/EXEC: concurrent callers can
+        # never both see a free slot and overshoot the limit.
+        pipe = self._redis.pipeline(transaction=True)
+        pipe.zremrangebyscore(key, 0, now - self._window)
+        pipe.zadd(key, {member: now})
+        pipe.zcard(key)
+        pipe.expire(key, int(self._window * 2) + 1)
+        results = await pipe.execute()
+        if int(results[2]) <= self._max_requests:
+            return 0.0
+        await self._redis.zrem(key, member)
+        oldest = await self._redis.zrange(key, 0, 0, withscores=True)
+        if not oldest:
+            return 0.0
+        return max(float(oldest[0][1]) + self._window - time.time(), 0.001)
 
     async def acquire(self, key: str = "default") -> float:
         if not self._redis or not settings.redis_enabled:
             return await self._local.acquire()
 
-        now = time.time()
-        window = 60.0
-        max_tokens = settings.llm_rate_per_minute
-
+        waited = 0.0
         try:
-            pipe = self._redis.pipeline()
-            pipe.zremrangebyscore(key, 0, now - window)
-            pipe.zcard(key)
-            count, = await pipe.execute()
-            count_result = count[1] if isinstance(count, list) else count
+            while True:
+                wait = await self._try_admit(key)
+                if wait <= 0:
+                    return waited
+                await asyncio.sleep(wait)
+                waited += wait
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if not self._warned:
+                self._warned = True
+                logger.warning(
+                    "Redis rate limiter unavailable ({}); "
+                    "using in-memory token bucket",
+                    type(e).__name__,
+                )
+            return waited + await self._local.acquire()
 
-            current_count = (
-                count_result if isinstance(count_result, int) else int(count_result)
+
+class RedisDomainRateLimiter(DomainRateLimiter):
+    """Per-domain scraper limiter shared through Redis.
+
+    Admits ``default_rate`` requests per one-second sliding window for each
+    hostname. Same ``wait(url)`` interface as ``DomainRateLimiter``; each
+    domain keeps a local token bucket to fall back on if Redis fails mid-run.
+    """
+
+    KEY_PREFIX = "ratelimit:domain:"
+
+    def __init__(self, redis_client, default_rate: float = 1.0, window: float = 1.0):
+        super().__init__(default_rate)
+        self._redis = redis_client
+        self._window = window
+        self._limiters: dict[str, RedisTokenBucket] = {}
+
+    async def wait(self, url: str):
+        domain = self._get_domain(url)
+        if domain not in self._limiters:
+            self._limiters[domain] = RedisTokenBucket(
+                self._redis,
+                max_requests=max(1, int(self._default_rate * self._window)),
+                window=self._window,
+                local=TokenBucket(rate=self._default_rate),
             )
+        await self._limiters[domain].acquire(f"{self.KEY_PREFIX}{domain}")
 
-            if current_count >= max_tokens:
-                oldest = await self._redis.zrange(key, 0, 0, withscores=True)
-                if oldest:
-                    wait = oldest[0][1] + window - now
-                    if wait > 0:
-                        await asyncio.sleep(wait)
-                        return wait
 
-            await self._redis.zadd(key, {str(now): now})
-            await self._redis.expire(key, 120)
-            return 0.0
-        except Exception:
-            return await self._local.acquire()
+def build_domain_rate_limiter(redis_client=None) -> DomainRateLimiter:
+    """Redis sliding-window limiter when a client is connected, else the
+    in-memory per-domain token bucket."""
+    if redis_client is not None and settings.redis_enabled:
+        return RedisDomainRateLimiter(redis_client, settings.rate_limit_per_domain)
+    logger.debug("Scraper rate limiter: in-memory token bucket (Redis not in use)")
+    return DomainRateLimiter(settings.rate_limit_per_domain)
 
 
 class LLMRateLimiter:

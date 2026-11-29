@@ -12,6 +12,7 @@ from new.config import settings
 from new.db import init_db
 from new.data_lifecycle import fail_interrupted_runs, purge_forever
 from new.middleware import BodyLimitMiddleware, SecurityHeadersMiddleware
+from new.redis_client import close_redis, init_redis
 from new.api.runs import router as new_runs_router
 from new.api.health import router as new_health_router
 from new.api.ws import router as new_ws_router
@@ -26,9 +27,12 @@ async def lifespan(application: FastAPI):
     init_db()
     fail_interrupted_runs()
     purge = asyncio.create_task(purge_forever())
+    # Optional Redis: falls back to the in-memory limiter and gate when off.
+    await task_manager.enable_redis_queue(await init_redis())
     yield
     purge.cancel()
     await task_manager.cleanup()
+    await close_redis()
 
 
 setup_logging()

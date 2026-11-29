@@ -11,12 +11,16 @@ from new.db import engine
 from new.models import Run
 
 
+QUEUE_TIMEOUT_SECONDS = 30
+
+
 class TaskManager:
     def __init__(self):
         self._tasks: dict[str, asyncio.Task] = {}
         self._pipelines: dict[str, Pipeline] = {}
         self._owners: dict[str, str] = {}
         self._owner_locks: dict[str, asyncio.Lock] = {}
+        self._turns: dict[str, asyncio.Event] = {}
         self._queue: Optional[RedisPipelineQueue] = None
         self._gate = get_run_gate()
 
@@ -24,18 +28,35 @@ class TaskManager:
         self._queue = queue
         queue.set_handler(self._execute_queued_run)
 
+    async def enable_redis_queue(self, redis_client) -> bool:
+        """Route runs through the Redis queue if a client is connected.
+
+        Returns False (and leaves the in-memory gate in charge) otherwise.
+        """
+        if redis_client is None or not settings.redis_enabled:
+            logger.info("TaskManager: Redis not in use, runs go through the in-memory gate")
+            return False
+        queue = RedisPipelineQueue(redis_client)
+        self.set_queue(queue)
+        await queue.start_worker()
+        logger.info("TaskManager: runs go through Redis queue '{}'", settings.redis_queue_key)
+        return True
+
     async def _execute_queued_run(self, run_id: str):
-        pipeline = self._pipelines.get(run_id)
-        if pipeline:
-            logger.info("TaskManager: executing queued run {}", run_id)
-            await pipeline.execute(run_id)
+        # Returns at once, so a long or paused run never holds up the worker.
+        # Runs queued by another process, or already stopped, aren't here.
+        turn = self._turns.get(run_id)
+        if turn:
+            turn.set()
+        else:
+            logger.info("TaskManager: skipping queued run {} (stopped or unknown)", run_id)
 
     def start_run(self, run_id: str, pipeline: Pipeline, owner: str):
         self._owners[run_id] = owner
         self._pipelines[run_id] = pipeline
 
         if self._queue and settings.redis_enabled:
-            task = asyncio.create_task(self._start_queued(self._queue, run_id, pipeline))
+            task = asyncio.create_task(self._start_queued(self._queue, run_id, pipeline, owner))
         else:
             task = asyncio.create_task(self._start_gated(run_id, pipeline, owner))
 
@@ -44,16 +65,24 @@ class TaskManager:
         logger.info("TaskManager: scheduled run {}", run_id)
 
     async def _start_queued(
-        self, queue: RedisPipelineQueue, run_id: str, pipeline: Pipeline
+        self, queue: RedisPipelineQueue, run_id: str, pipeline: Pipeline, owner: str
     ):
+        """Redis decides the order; the run itself always goes through
+        _start_gated, so every limit applies with or without Redis."""
+        turn = self._turns[run_id] = asyncio.Event()
         try:
-            queued = await queue.enqueue(run_id)
-            if not queued:
-                logger.info("TaskManager: running {} directly (queue unavailable)", run_id)
-                await pipeline.execute(run_id)
+            if not await asyncio.wait_for(queue.enqueue(run_id), QUEUE_TIMEOUT_SECONDS):
+                raise ConnectionError
+            # Another process may take the ID, or Redis may lose it.
+            await asyncio.wait_for(turn.wait(), QUEUE_TIMEOUT_SECONDS)
+        except (asyncio.TimeoutError, ConnectionError):
+            logger.warning(
+                "TaskManager: Redis queue unavailable, run {} falls back to the in-memory gate",
+                run_id,
+            )
         finally:
-            self._tasks.pop(run_id, None)
-            self._pipelines.pop(run_id, None)
+            self._turns.pop(run_id, None)
+        await self._start_gated(run_id, pipeline, owner)
 
     async def _start_gated(self, run_id: str, pipeline: Pipeline, owner: str):
         # Each browser's runs take turns, so one browser holds at most one slot.
@@ -63,6 +92,8 @@ class TaskManager:
         try:
             async with lock:
                 await slot.acquire()
+                if pipeline.stop_requested:
+                    return
                 await asyncio.wait_for(pipeline.execute(run_id), settings.max_run_seconds)
         except asyncio.TimeoutError:
             logger.warning("TaskManager: run {} hit the time limit", run_id)
@@ -130,6 +161,9 @@ class TaskManager:
         return task is not None and not task.done()
 
     async def cleanup(self):
+        if self._queue:
+            await self._queue.stop_worker()
+            self._queue = None
         tasks = list(self._tasks.values())
         for task in tasks:
             task.cancel()
@@ -137,8 +171,6 @@ class TaskManager:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
         self._pipelines.clear()
-        if self._queue:
-            await self._queue.stop_worker()
 
 
 task_manager = TaskManager()

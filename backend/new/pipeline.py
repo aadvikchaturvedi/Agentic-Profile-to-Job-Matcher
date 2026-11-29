@@ -18,7 +18,8 @@ from new.agents.parser import ParserAgent
 from new.agents.enrichment import EnrichmentAgent
 from new.agents.matching import MatchingAgent
 from new.models import Resume, JobMatch
-from new.rate_limiter import DomainRateLimiter
+from new.rate_limiter import build_domain_rate_limiter
+from new.redis_client import get_redis
 from new.run_queue import RunSlot
 from loguru import logger
 
@@ -30,7 +31,7 @@ class Pipeline:
             model=settings.llm_model,
             api_key=settings.groq_api_key
         )
-        self.rate_limiter = DomainRateLimiter(settings.rate_limit_per_domain)
+        self.rate_limiter = build_domain_rate_limiter(get_redis())
         self._event_handlers: list[EventCallback] = []
         self._stop_requested = False
         self.slot: Optional[RunSlot] = None
@@ -75,6 +76,10 @@ class Pipeline:
             await self._save_event(run_id, agent, status, message)
 
         return callback
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_requested
 
     def request_stop(self):
         self._stop_requested = True

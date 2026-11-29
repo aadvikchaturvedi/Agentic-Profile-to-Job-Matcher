@@ -12,5 +12,3 @@ ignore_missing_imports = true
 testpaths = ["backend/tests"]
 pythonpath = ["backend"]
 asyncio_mode = "auto"
-
-

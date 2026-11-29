@@ -28,8 +28,10 @@ loguru>=0.7.0
 pyyaml>=6.0
 psutil>=6.0.0
 sqlmodel>=0.0.22
+redis>=5.0.0  # optional at runtime: only used when JOBEXTRACT_REDIS_ENABLED=true
 
 # Dev / CI
 mypy>=1.15.0
 pytest>=8.0.0
 pytest-asyncio>=0.25.0
+fakeredis>=2.20.0

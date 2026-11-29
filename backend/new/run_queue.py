@@ -3,6 +3,8 @@ import json
 import time
 from typing import Optional, Callable, Awaitable
 
+from loguru import logger
+
 from new.config import settings
 
 
@@ -39,12 +41,17 @@ class RedisPipelineQueue:
         if not self._redis or not settings.redis_enabled:
             return None
         try:
-            _, value = await self._redis.brpop(
-                settings.redis_queue_key, timeout=timeout
-            )
-            return value.decode() if isinstance(value, bytes) else value
+            item = await self._redis.brpop(settings.redis_queue_key, timeout=timeout)
+        except asyncio.CancelledError:
+            raise
         except Exception:
+            # Redis went away: back off instead of spinning on a dead socket.
+            await asyncio.sleep(1)
             return None
+        if not item:
+            return None
+        value = item[1]
+        return value.decode() if isinstance(value, bytes) else value
 
     async def queue_length(self) -> int:
         if not self._redis or not settings.redis_enabled:
@@ -68,7 +75,7 @@ class RedisPipelineQueue:
                 try:
                     await self._handler(run_id)
                 except Exception as e:
-                    print(f"[Queue] Handler failed for {run_id}: {e}")
+                    logger.error("[Queue] Handler failed for {}: {}", run_id, e)
             await asyncio.sleep(0.1)
 
     async def stop_worker(self):
