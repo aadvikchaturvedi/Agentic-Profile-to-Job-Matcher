@@ -142,7 +142,7 @@ class EnrichmentAgent(BaseAgent):
         logger.info("[AGENT:EnrichmentAgent] run() ENTERED for run_id={}", run_id)
         if not raw_jobs:
             logger.warning("EnrichmentAgent: no raw jobs to enrich")
-            await self.emit("failed", "No raw jobs to enrich")
+            await self.emit("skipped", "No jobs to enrich")
             return {"enriched_jobs": [], "total": 0}
 
         await self.emit("started", f"Enriching {len(raw_jobs)} job(s)")
@@ -154,14 +154,18 @@ class EnrichmentAgent(BaseAgent):
             text_snippet = job.get("text_snippet", "") or job.get("source_snippet", "") or ""
             link = job.get("link", "") or job.get("source_url", "")
 
-            combined_text = f"{title} {company} {text_snippet}"
+            combined_text = f"{title} {company} {text_snippet} {job.get('salary_text') or ''}"
 
             tech_stack = self._extract_tech_stack(combined_text)
             location_type, location_raw = self._infer_location_type(combined_text)
             salary_min, salary_max, currency = self._normalize_salary(combined_text)
 
-            if not location_raw:
-                location_raw = job.get("location_raw") or ""
+            # The page's own location beats words cut out of the description.
+            given = job.get("location_raw") or ""
+            if given:
+                given_type, found = self._infer_location_type(given)
+                location_type = given_type if found else location_type
+                location_raw = given
 
             enriched_job = {
                 "title": title,
@@ -172,6 +176,8 @@ class EnrichmentAgent(BaseAgent):
                 "salary_max": salary_max,
                 "currency": currency,
                 "tech_stack": tech_stack,
+                # The AI scorer needs the description, not only the title.
+                "text_snippet": text_snippet,
                 "source_url": link,
             }
             enriched_job["confidence"] = self._compute_confidence(enriched_job)

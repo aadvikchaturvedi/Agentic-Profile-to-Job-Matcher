@@ -255,7 +255,7 @@ export default function ResultsGrid({
   if (jobs.length === 0) {
     return (
       <div className="flex items-center justify-center h-64 text-[#6b6b6b] text-sm">
-        No jobs found for this URL.
+        No jobs found. Use the address of a page that lists jobs.
       </div>
     );
   }

@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import asyncio
 import re
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 from urllib.parse import urlparse, urljoin
 from loguru import logger
 from new.agents.base import BaseAgent, LLMClient, EventCallback
 from new.rate_limiter import DomainRateLimiter
 from new.config import settings
+from new.page_jobs import clean_page_jobs
 from new.safe_proxy import is_safe_url, start_proxy
 
 if TYPE_CHECKING:
-    from playwright.async_api import Browser, BrowserContext, Playwright
+    from playwright.async_api import Browser, BrowserContext, Page, Playwright
+
+
+_EXTRACTOR = (Path(__file__).parent.parent / "page_extractor.js").read_text()
 
 
 class ScraperAgent(BaseAgent):
@@ -29,6 +34,7 @@ class ScraperAgent(BaseAgent):
         self._browser: Optional[Browser] = None
         self._context: Optional[BrowserContext] = None
         self._proxy: Optional[asyncio.Server] = None
+        self._page_jobs: dict[str, list[dict]] = {}
 
     async def _ensure_browser(self) -> BrowserContext:
         if self._context is None:
@@ -78,6 +84,7 @@ class ScraperAgent(BaseAgent):
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=30000)
             await asyncio.sleep(1)
+            self._page_jobs[url] = await self._read_jobs(page)
             content = await page.content()
             return content, page.url
         except Exception as e:
@@ -91,6 +98,21 @@ class ScraperAgent(BaseAgent):
         finally:
             await page.close()
 
+    async def _read_jobs(self, page: Page) -> list[dict]:
+        """Jobs as the rendered page shows them. The page controls this code's
+        surroundings, so the result is untrusted and cleaned."""
+        for wait in (0, 3):  # script-built lists can take a moment to appear
+            await asyncio.sleep(wait)
+            try:
+                result = await asyncio.wait_for(page.evaluate(_EXTRACTOR), 15)
+                jobs = clean_page_jobs(result)
+            except Exception as e:
+                logger.warning("[AGENT:ScraperAgent] page reader failed: {}", type(e).__name__)
+                return []
+            if jobs:
+                return jobs
+        return []
+
     async def _find_pagination_urls(self, html: str, base_url: str) -> list[str]:
         parsed = urlparse(base_url)
         page_urls = set()
@@ -103,9 +125,12 @@ class ScraperAgent(BaseAgent):
                 full.startswith((f"{parsed.scheme}://{parsed.netloc}",))
                 and parsed.netloc
             ):
-                if re.search(r"[?&]page=\d+|/page/\d+|/jobs\b", full, re.I):
+                full = full.split("#")[0]
+                # Further pages of results only: following every /jobs link
+                # wasted the page limit on sign-in and posting forms.
+                if re.search(r"[?&](?:page|p|pg)=\d+|/page/\d+", full, re.I) and full != base_url:
                     page_urls.add(full)
-        return sorted(page_urls)
+        return sorted(page_urls, key=lambda u: (int((re.findall(r"\d+", u) or ["0"])[-1][:9]), u))
 
     async def run(self, context: dict) -> dict:
         run_id = context.get("run_id", "?")
@@ -130,7 +155,7 @@ class ScraperAgent(BaseAgent):
                 return {"pages": pages, "error": error_msg}
             title_match = re.search(r"<title>(.*?)</title>", content, re.DOTALL | re.IGNORECASE)
             title = title_match.group(1).strip() if title_match else final_url
-            pages.append({"url": final_url, "html": content, "page_num": 1, "title": title})
+            pages.append({"url": final_url, "html": content, "page_num": 1, "title": title, "jobs": self._page_jobs.pop(url, [])})
             await self.emit(
                 "progress",
                 f"Scraped page 1: {title[:80]}",
@@ -164,6 +189,7 @@ class ScraperAgent(BaseAgent):
                             "html": p_content,
                             "page_num": i,
                             "title": p_title,
+                            "jobs": self._page_jobs.pop(page_url, []),
                         }
                     )
                     await self.emit(

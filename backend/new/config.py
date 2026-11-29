@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     max_active_runs: int = 20  # running, queued and paused, across everyone
     max_active_runs_per_owner: int = 3
     max_run_seconds: int = 1200  # includes time spent paused
-    llm_timeout_seconds: float = 30.0
+    llm_timeout_seconds: float = 60.0  # a local model can need 30s just to load
     runs_per_hour: int = 10
     uploads_per_hour: int = 10
     # IDs are free to create, so each address is limited too.
